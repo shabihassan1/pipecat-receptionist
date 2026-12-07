@@ -1,0 +1,106 @@
+"""Builds the speech-to-text, LLM and text-to-speech services from settings.
+
+The LLM and TTS are the parts most likely to change (latency, cost, quota), so
+they are chosen by ``LLM_PROVIDER`` and ``TTS_PROVIDER`` at runtime. Adding a
+provider means adding one builder to a table; nothing else in the bot changes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from pipecat.services.google.gemini_live.stt import GeminiSTTService
+from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.google.tts import GeminiTTSService
+from pipecat.services.groq.llm import GroqLLMService
+from pipecat.services.llm_service import LLMService
+from pipecat.services.piper.tts import PiperTTSService
+from pipecat.services.tts_service import TTSService
+from pipecat.transcriptions.language import Language
+
+from receptionist.config import LLMProvider, Settings, TTSProvider
+
+# Gemini 3.8 TTS models take a style note separately from the spoken text.
+TTS_STYLE = "A friendly, calm small-business receptionist on the phone. Natural pace."
+
+
+def build_stt(settings: Settings) -> GeminiSTTService:
+    """Streaming speech-to-text on the Gemini Live API."""
+    return GeminiSTTService(
+        api_key=settings.google_api_key,
+        settings=GeminiSTTService.Settings(
+            model=settings.stt_model,
+            languages=[Language.EN_US],
+        ),
+    )
+
+
+def _build_gemini_tts(settings: Settings) -> TTSService:
+    # Gemini API backend (an API key), not Google Cloud Text-to-Speech.
+    return GeminiTTSService(
+        api_key=settings.google_api_key,
+        settings=GeminiTTSService.Settings(
+            model=settings.gemini_tts_model,
+            voice=settings.tts_voice,
+            language=Language.EN_US,
+            prompt=TTS_STYLE,
+        ),
+    )
+
+
+def _build_piper_tts(settings: Settings) -> TTSService:
+    # Runs locally on the CPU, with no key or quota. Downloads the voice (about
+    # 60 MB) on first use.
+    return PiperTTSService(settings=PiperTTSService.Settings(voice=settings.tts_voice))
+
+
+_TTS_BUILDERS: dict[TTSProvider, Callable[[Settings], TTSService]] = {
+    "gemini": _build_gemini_tts,
+    "piper": _build_piper_tts,
+}
+
+
+def build_tts(settings: Settings) -> TTSService:
+    """Build the text-to-speech service for ``settings.tts_provider``."""
+    try:
+        builder = _TTS_BUILDERS[settings.tts_provider]
+    except KeyError:
+        raise ValueError(f"Unknown TTS provider: {settings.tts_provider!r}") from None
+    return builder(settings)
+
+
+def _build_gemini_llm(settings: Settings, system_prompt: str) -> LLMService:
+    return GoogleLLMService(
+        api_key=settings.google_api_key,
+        settings=GoogleLLMService.Settings(
+            model=settings.gemini_llm_model,
+            system_instruction=system_prompt,
+        ),
+    )
+
+
+def _build_groq_llm(settings: Settings, system_prompt: str) -> LLMService:
+    if not settings.groq_api_key:
+        raise ValueError("The groq provider needs GROQ_API_KEY.")
+    return GroqLLMService(
+        api_key=settings.groq_api_key,
+        settings=GroqLLMService.Settings(
+            model=settings.groq_llm_model,
+            system_instruction=system_prompt,
+        ),
+    )
+
+
+_LLM_BUILDERS: dict[LLMProvider, Callable[[Settings, str], LLMService]] = {
+    "gemini": _build_gemini_llm,
+    "groq": _build_groq_llm,
+}
+
+
+def build_llm(settings: Settings, system_prompt: str) -> LLMService:
+    """Build the LLM for ``settings.llm_provider`` with the given system prompt."""
+    try:
+        builder = _LLM_BUILDERS[settings.llm_provider]
+    except KeyError:
+        raise ValueError(f"Unknown LLM provider: {settings.llm_provider!r}") from None
+    return builder(settings, system_prompt)

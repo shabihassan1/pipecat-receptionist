@@ -1,0 +1,245 @@
+"""Headless smoke test: one text turn through the real LLM and TTS, no microphone.
+
+    uv run scripts/smoke_test.py                  # provider from LLM_PROVIDER
+    uv run scripts/smoke_test.py --provider groq  # needs GROQ_API_KEY
+    uv run scripts/smoke_test.py --tts piper     # local TTS, no quota
+    uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
+
+Prints the reply, whether TTS produced audio, and each service's time to first
+byte. Transient failures (for example 503 "high demand" on the free tier) are
+retried with exponential backoff, and every attempt is reported.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dotenv import load_dotenv
+from loguru import logger
+from pipecat.frames.frames import (
+    EndFrame,
+    ErrorFrame,
+    Frame,
+    LLMFullResponseEndFrame,
+    LLMMessagesAppendFrame,
+    LLMTextFrame,
+    TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+    TTSTextFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.workers.runner import WorkerRunner
+
+from receptionist.business import load_business
+from receptionist.config import Settings, load_settings
+from receptionist.metrics import TTFBLogger
+from receptionist.prompts import build_system_prompt
+from receptionist.services import build_llm, build_tts
+
+TURN_TIMEOUT_SECS = 60.0
+
+
+@dataclass
+class TurnResult:
+    started_at: float = 0.0
+    spoken: list[str] = field(default_factory=list)
+    audio_frames: int = 0
+    audio_secs: float = 0.0
+    llm_first_text_secs: float | None = None
+    tts_first_audio_secs: float | None = None
+    total_secs: float | None = None
+    llm_ttfb: float | None = None
+    tts_ttfb: float | None = None
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def reply(self) -> str:
+        return " ".join(part.strip() for part in self.spoken)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.reply) and self.audio_frames > 0 and not self.errors
+
+    def elapsed(self) -> float:
+        return time.perf_counter() - self.started_at
+
+
+class TurnCollector(FrameProcessor):
+    """Sink after TTS: records the spoken text and audio, and when the turn ends.
+
+    TTS consumes the LLM's text and re-emits it as ``TTSTextFrame``s as each
+    sentence is spoken. The turn is over once the LLM response has ended and
+    TTS has stopped; Pipecat may deliver those two in either order.
+    """
+
+    def __init__(self, result: TurnResult) -> None:
+        super().__init__()
+        self._result = result
+        self._llm_done = False
+        self._tts_speaking = False
+        self.done = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        r = self._result
+        if isinstance(frame, TTSTextFrame):
+            r.spoken.append(frame.text)
+        elif isinstance(frame, TTSAudioRawFrame):
+            if r.tts_first_audio_secs is None:
+                r.tts_first_audio_secs = r.elapsed()
+            r.audio_frames += 1
+            r.audio_secs += len(frame.audio) / (2 * frame.sample_rate * frame.num_channels)
+        elif isinstance(frame, TTSStartedFrame):
+            self._tts_speaking = True
+        elif isinstance(frame, TTSStoppedFrame):
+            self._tts_speaking = False
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            self._llm_done = True
+
+        if self._llm_done and not self._tts_speaking and not self.done.is_set():
+            r.total_secs = r.elapsed()
+            self.done.set()
+        await self.push_frame(frame, direction)
+
+
+class TurnObserver(BaseObserver):
+    """Watches the whole pipeline for the LLM's first token and for errors."""
+
+    def __init__(self, result: TurnResult, done: asyncio.Event) -> None:
+        super().__init__(observe_every_push=False)
+        self._result = result
+        self._done = done
+
+    async def on_push_frame(self, data: FramePushed) -> None:
+        r = self._result
+        if isinstance(data.frame, LLMTextFrame) and r.llm_first_text_secs is None:
+            r.llm_first_text_secs = r.elapsed()
+        elif isinstance(data.frame, ErrorFrame):
+            r.errors.append(f"{data.source}: {data.frame.error}")
+            self._done.set()
+
+
+def resolve_settings(provider: str | None, tts: str | None) -> Settings:
+    settings = load_settings()
+    if provider:
+        settings = dataclasses.replace(settings, llm_provider=provider)
+    if tts:
+        settings = dataclasses.replace(settings, tts_provider=tts)
+    return settings
+
+
+async def run_turn(question: str, settings: Settings) -> TurnResult:
+    business = load_business(settings.business_file)
+
+    llm = build_llm(settings, build_system_prompt(business))
+    tts = build_tts(settings)
+    context = LLMContext()
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+
+    result = TurnResult()
+    collector = TurnCollector(result)
+    ttfb = TTFBLogger()
+
+    worker = PipelineWorker(
+        Pipeline([user_aggregator, llm, tts, collector, assistant_aggregator]),
+        params=PipelineParams(enable_metrics=True),
+        observers=[ttfb, TurnObserver(result, collector.done)],
+        enable_rtvi=False,
+    )
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    run_task = asyncio.create_task(runner.run())
+
+    # Time from here, so service start-up is not counted against the turn.
+    result.started_at = time.perf_counter()
+    await worker.queue_frames(
+        [LLMMessagesAppendFrame(messages=[{"role": "user", "content": question}], run_llm=True)]
+    )
+    try:
+        await asyncio.wait_for(collector.done.wait(), timeout=TURN_TIMEOUT_SECS)
+    except TimeoutError:
+        result.errors.append(f"no complete reply within {TURN_TIMEOUT_SECS:.0f}s")
+
+    if result.errors:
+        await runner.cancel()
+    else:
+        await worker.queue_frame(EndFrame())
+    await run_task
+
+    # A failed request still stops the TTFB timer, so only trust it on success.
+    if result.ok:
+        result.llm_ttfb = ttfb.first(type(llm).__name__)
+        result.tts_ttfb = ttfb.first(type(tts).__name__)
+    return result
+
+
+def _fmt(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}s"
+
+
+def report(result: TurnResult, settings: Settings) -> None:
+    print()
+    print(f"LLM:               {settings.llm_provider} ({settings.llm_model})")
+    print(f"TTS:               {settings.tts_provider} ({settings.tts_voice})")
+    print(f"Reply:             {result.reply or '(none)'}")
+    print(
+        f"TTS audio:         {'yes' if result.audio_frames else 'NO'} "
+        f"({result.audio_frames} frames, {result.audio_secs:.1f}s of speech)"
+    )
+    print(f"LLM TTFB:          {_fmt(result.llm_ttfb)}  (Pipecat metric)")
+    print(f"TTS TTFB:          {_fmt(result.tts_ttfb)}  (Pipecat metric, first sentence)")
+    print(f"First LLM text:    {_fmt(result.llm_first_text_secs)}  (wall clock from request)")
+    print(f"First TTS audio:   {_fmt(result.tts_first_audio_secs)}  (wall clock from request)")
+    print(f"Turn complete:     {_fmt(result.total_secs)}")
+    for error in result.errors:
+        print(f"Error:             {error}")
+
+
+async def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--provider", choices=["gemini", "groq"], default=None)
+    parser.add_argument("--tts", choices=["gemini", "piper"], default=None)
+    parser.add_argument("--question", default="What are your hours?")
+    parser.add_argument("--attempts", type=int, default=4)
+    parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
+    args = parser.parse_args()
+
+    load_dotenv(override=True)
+    logger.remove()
+    logger.add(sys.stderr, level="DEBUG" if args.verbose else "INFO")
+
+    settings = resolve_settings(args.provider, args.tts)
+    print(f"Question: {args.question!r}")
+
+    backoff = 2.0
+    for attempt in range(1, args.attempts + 1):
+        print(f"\nAttempt {attempt} of {args.attempts}")
+        result = await run_turn(args.question, settings)
+        report(result, settings)
+        if result.ok:
+            return 0
+        if attempt < args.attempts:
+            print(f"Retrying in {backoff:.0f}s")
+            await asyncio.sleep(backoff)
+            backoff *= 2
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
