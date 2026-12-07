@@ -11,7 +11,7 @@ from pipecat.services.piper.tts import PiperTTSService
 
 from receptionist.config import Settings
 from receptionist.resilience import ResilientGoogleLLMService
-from receptionist.services import build_llm, build_stt, build_tts
+from receptionist.services import STT_FINAL_TRANSCRIPT_WAIT_SECS, build_llm, build_stt, build_tts
 
 PROMPT = "You are a test receptionist."
 
@@ -68,6 +68,14 @@ def test_stt_uses_gemini(settings):
 
     assert isinstance(stt, GeminiSTTService)
     assert stt._settings.model == settings.stt_model
+
+
+def test_stt_waits_long_enough_for_a_late_final_transcript(settings):
+    stt = build_stt(settings)
+
+    # Pipecat's default (0.60 s) is shorter than this model's measured latency.
+    assert stt._ttfs_p99_latency == STT_FINAL_TRANSCRIPT_WAIT_SECS
+    assert STT_FINAL_TRANSCRIPT_WAIT_SECS > 0.7
 
 
 def test_gemini_tts_provider_builds_gemini_tts(settings):

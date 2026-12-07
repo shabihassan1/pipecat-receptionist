@@ -24,10 +24,22 @@ from receptionist.resilience import ResilientGoogleLLMService
 TTS_STYLE = "A friendly, calm small-business receptionist on the phone. Natural pace."
 
 
+# How long after the caller stops speaking to wait for the final transcript of
+# what they said last. Pipecat's default for Gemini is 0.60 s, but this model's
+# final transcripts arrive about 0.65 to 0.70 s after speech ends. When an
+# utterance comes back in two parts ("My name is John." ... "John Rogers"), the
+# 0.60 s wait ran out between them: the turn ended with only the first part,
+# then the second part started a new turn and interrupted the reply. Gemini
+# marks every final transcript as finalized, which ends the turn at once, so a
+# longer wait only matters in that case and adds no delay to ordinary turns.
+STT_FINAL_TRANSCRIPT_WAIT_SECS = 1.0
+
+
 def build_stt(settings: Settings) -> GeminiSTTService:
     """Streaming speech-to-text on the Gemini Live API."""
     return GeminiSTTService(
         api_key=settings.google_api_key,
+        ttfs_p99_latency=STT_FINAL_TRANSCRIPT_WAIT_SECS,
         settings=GeminiSTTService.Settings(
             model=settings.stt_model,
             languages=[Language.EN_US],
