@@ -1,0 +1,209 @@
+"""Keeping the caller from hearing silence when the LLM fails.
+
+WORKAROUND for Pipecat 1.18. ``GoogleLLMService._process_context`` catches any
+API error, including a 503 UNAVAILABLE ("high demand") raised in the middle of
+a streamed response, pushes it as a non-fatal ``ErrorFrame`` and ends the
+response. Nothing retries it:
+
+- ``retry_on_timeout`` only re-issues a request whose first chunk never
+  arrives. It does not cover errors, or anything after the first chunk.
+- ``ServiceSwitcher`` with ``ServiceSwitcherStrategyFailover`` only fails over
+  when the error makes the service unusable (a permanent category such as
+  authentication). A 503 is classified as a transient server error, so the
+  switcher keeps the same service, and in any case it never replays the
+  request that failed.
+
+So the caller hears whatever text had streamed before the error (on the first
+live call: "I am") and then nothing. ``ResilientGoogleLLMService`` handles that
+here, in the bot, without changing Pipecat:
+
+1. Streamed text is held back until a sentence is complete. TTS waits for a
+   full sentence before speaking anyway, so this costs no audible delay, and a
+   failure never leaves half a sentence for TTS to speak. A failure before the
+   first sentence has produced nothing the caller heard.
+2. If the request fails before that point (an error or a stall past the
+   timeout), it is sent once more to a fallback model. A 429 (quota or rate
+   limit) also puts the main model aside for a while, so later turns go
+   straight to the fallback instead of paying for a request that will fail.
+3. If every attempt fails, the bot says a short fixed apology, so the caller
+   knows to repeat themselves.
+4. A failure after the first sentence was released ends the reply after the
+   last complete sentence: the caller has heard something whole, and starting
+   the answer again would be worse than stopping.
+
+Remove this once Pipecat retries transient LLM errors itself.
+"""
+
+from __future__ import annotations
+
+import socket
+import time
+from collections.abc import AsyncIterator
+
+from google.api_core.exceptions import DeadlineExceeded
+from google.genai.errors import APIError, ClientError, ServerError
+from google.genai.types import Candidate, Content, GenerateContentResponse, Part
+from loguru import logger
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.google.llm import GoogleLLMService
+from pipecat.utils.string import match_endofsentence
+
+# Said when no model could answer. Short, and it tells the caller what to do.
+FALLBACK_APOLOGY = "Sorry, I didn't catch that, could you say it again?"
+
+# HTTP statuses worth another attempt: timeouts, rate limits and server errors.
+_RETRYABLE_CLIENT_CODES = frozenset({408, 429})
+
+# After a 429 on the main model, how long to send requests to the fallback first.
+QUOTA_COOLDOWN_SECS = 300.0
+
+
+def is_retryable(error: BaseException) -> bool:
+    """Whether a failed request might succeed if sent again, possibly to another model."""
+    if isinstance(error, ServerError):
+        return True
+    if isinstance(error, ClientError):
+        return error.code in _RETRYABLE_CLIENT_CODES
+    if isinstance(error, APIError):
+        return False
+    return isinstance(error, (TimeoutError, DeadlineExceeded, ConnectionError, socket.gaierror))
+
+
+def _is_quota_error(error: BaseException) -> bool:
+    return isinstance(error, ClientError) and error.code == 429
+
+
+def _short(error: BaseException) -> str:
+    """A one-line description of an API error, without the full JSON body."""
+    if isinstance(error, APIError):
+        return f"{error.code} {error.status}"
+    return f"{type(error).__name__}: {error}"
+
+
+def _spoken_text(chunk: GenerateContentResponse) -> str:
+    """The answer text in a streamed chunk, leaving out thoughts."""
+    text = ""
+    for candidate in chunk.candidates or []:
+        if candidate.content and candidate.content.parts:
+            for part in candidate.content.parts:
+                if part.text and not part.thought:
+                    text += part.text
+    return text
+
+
+def _text_chunk(text: str) -> GenerateContentResponse:
+    """A chunk carrying fixed text, shaped like one the API streams."""
+    return GenerateContentResponse(
+        candidates=[Candidate(content=Content(role="model", parts=[Part(text=text)]))]
+    )
+
+
+class ResilientGoogleLLMService(GoogleLLMService):
+    """``GoogleLLMService`` that retries a failed request and never ends in silence.
+
+    See the module docstring for why this exists and how it behaves.
+    """
+
+    def __init__(
+        self,
+        *,
+        fallback_model: str | None = None,
+        apology: str = FALLBACK_APOLOGY,
+        quota_cooldown_secs: float = QUOTA_COOLDOWN_SECS,
+        **kwargs,
+    ):
+        """Initialize the service.
+
+        Args:
+            fallback_model: Model for the second attempt when the first fails.
+                ``None`` retries the main model once instead.
+            apology: What to say when every attempt fails.
+            quota_cooldown_secs: After a 429 from the main model, how long to try
+                the fallback model first.
+            **kwargs: Passed to ``GoogleLLMService``.
+        """
+        super().__init__(**kwargs)
+        self._fallback_model = fallback_model
+        self._apology = apology
+        self._quota_cooldown_secs = quota_cooldown_secs
+        self._main_model_resting_until = 0.0
+        # Which model produced the last reply, or None if none did.
+        self.last_reply_model: str | None = None
+
+    def attempt_models(self) -> list[str]:
+        """The models to try for the next request, in order."""
+        main = str(self._settings.model)
+        fallback = self._fallback_model or main
+        if fallback != main and time.monotonic() < self._main_model_resting_until:
+            return [fallback, main]
+        return [main, fallback]
+
+    async def _stream_response(self, context: LLMContext) -> AsyncIterator[GenerateContentResponse]:
+        models = self.attempt_models()
+        main = self._settings.model
+        self.last_reply_model = None
+        last_error: BaseException | None = None
+        for attempt, model in enumerate(models, start=1):
+            # The parent reads the model from settings when it builds the request
+            # and when it labels metrics, so point it at this attempt's model.
+            self._settings.model = model
+            held: list[GenerateContentResponse] = []
+            held_text = ""
+            released = False
+            try:
+                async for chunk in super()._stream_response(context):
+                    held.append(chunk)
+                    held_text += _spoken_text(chunk)
+                    if match_endofsentence(held_text):
+                        # A complete sentence: safe to let TTS speak it.
+                        for held_chunk in held:
+                            yield held_chunk
+                        held.clear()
+                        held_text = ""
+                        released = True
+                # The stream ended normally: release whatever is left.
+                for held_chunk in held:
+                    yield held_chunk
+                self.last_reply_model = model
+                if model != main:
+                    # Pipecat labels the TTFB metric with the main model.
+                    logger.info(f"{self}: this reply came from {model}")
+                return
+            except Exception as e:
+                if not is_retryable(e):
+                    raise
+                last_error = e
+                if model == main and _is_quota_error(e):
+                    self._main_model_resting_until = time.monotonic() + self._quota_cooldown_secs
+                if released:
+                    self.last_reply_model = model
+                    logger.warning(
+                        f"{self}: {model} failed after the first sentence was spoken; "
+                        f"ending the reply there: {_short(e)}"
+                    )
+                    await self.push_error(
+                        error_msg=f"LLM failed mid-reply, reply cut short: {_short(e)}",
+                        exception=e,
+                    )
+                    return
+                if attempt < len(models):
+                    logger.warning(
+                        f"{self}: {model} failed before anything was spoken ({_short(e)}); "
+                        f"retrying with {models[attempt]}"
+                    )
+                else:
+                    logger.error(f"{self}: {model} failed too ({_short(e)}); saying the apology")
+            finally:
+                # Put the main model back unless a settings update changed it meanwhile.
+                if self._settings.model == model:
+                    self._settings.model = main
+
+        # Every attempt failed before the caller heard anything.
+        await self.push_error(
+            error_msg=(
+                "LLM failed on every attempt, said the fallback apology: "
+                f"{_short(last_error) if last_error else 'no error recorded'}"
+            ),
+            exception=last_error,
+        )
+        yield _text_chunk(self._apology)
