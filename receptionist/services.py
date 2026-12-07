@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
 from pipecat.services.google.tts import GeminiTTSService
 from pipecat.services.groq.llm import GroqLLMService
@@ -62,13 +63,30 @@ def _build_gemini_tts(settings: Settings) -> TTSService:
 
 def _build_piper_tts(settings: Settings) -> TTSService:
     # Runs locally on the CPU, with no key or quota. Downloads the voice (about
-    # 60 MB) on first use.
-    return PiperTTSService(settings=PiperTTSService.Settings(voice=settings.tts_voice))
+    # 60 MB for a "medium" voice) on first use.
+    return PiperTTSService(
+        settings=PiperTTSService.Settings(
+            voice=settings.tts_voice, length_scale=settings.piper_length_scale
+        )
+    )
+
+
+def _build_cartesia_tts(settings: Settings) -> TTSService:
+    # Cartesia's streaming websocket API: hosted, low latency, needs a key.
+    if not settings.cartesia_api_key:
+        raise ValueError("The cartesia provider needs CARTESIA_API_KEY.")
+    if not settings.tts_voice:
+        raise ValueError("The cartesia provider needs TTS_VOICE set to a Cartesia voice id.")
+    return CartesiaTTSService(
+        api_key=settings.cartesia_api_key,
+        settings=CartesiaTTSService.Settings(voice=settings.tts_voice, language=Language.EN),
+    )
 
 
 _TTS_BUILDERS: dict[TTSProvider, Callable[[Settings], TTSService]] = {
     "gemini": _build_gemini_tts,
     "piper": _build_piper_tts,
+    "cartesia": _build_cartesia_tts,
 }
 
 

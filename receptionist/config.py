@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Literal
 
 LLMProvider = Literal["gemini", "groq"]
-TTSProvider = Literal["gemini", "piper"]
+TTSProvider = Literal["gemini", "piper", "cartesia"]
 SUPPORTED_LLM_PROVIDERS: tuple[LLMProvider, ...] = ("gemini", "groq")
-SUPPORTED_TTS_PROVIDERS: tuple[TTSProvider, ...] = ("gemini", "piper")
+SUPPORTED_TTS_PROVIDERS: tuple[TTSProvider, ...] = ("gemini", "piper", "cartesia")
 
-DEFAULT_VOICES: dict[TTSProvider, str] = {"gemini": "Kore", "piper": "en_US-amy-medium"}
+# Cartesia has no default: its voices are ids you pick in the Cartesia playground.
+DEFAULT_VOICES: dict[TTSProvider, str] = {"gemini": "Kore", "piper": "en_US-lessac-medium"}
 DEFAULT_BUSINESS_FILE = Path(__file__).resolve().parent.parent / "data" / "business.yaml"
 
 
@@ -33,6 +34,7 @@ class Settings:
     llm_provider: LLMProvider = "gemini"
     tts_provider: TTSProvider = "piper"
     groq_api_key: str | None = None
+    cartesia_api_key: str | None = None
     gemini_llm_model: str = "gemini-3.6-flash"
     # Tried once when the main Gemini model fails (a 503 "high demand", a
     # timeout). A different model has its own capacity, so it is a better bet
@@ -45,6 +47,10 @@ class Settings:
     stt_model: str = "gemini-3.5-transcribe-live"
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     voice_override: str | None = None
+    # Piper speaking pace: below 1.0 is faster than the voice's natural pace.
+    # None keeps the voice's own pace (en_US-lessac-medium speaks at about 180
+    # words a minute, a natural phone pace).
+    piper_length_scale: float | None = None
     business_file: Path = DEFAULT_BUSINESS_FILE
 
     @property
@@ -55,7 +61,7 @@ class Settings:
     @property
     def tts_voice(self) -> str:
         """``TTS_VOICE`` if set, otherwise the active TTS provider's default voice."""
-        return self.voice_override or DEFAULT_VOICES[self.tts_provider]
+        return self.voice_override or DEFAULT_VOICES.get(self.tts_provider, "")
 
     def __repr__(self) -> str:
         # Keep keys out of logs and tracebacks.
@@ -111,6 +117,16 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if llm_provider == "groq" and not groq_api_key:
         raise ConfigError("LLM_PROVIDER=groq needs GROQ_API_KEY to be set.")
 
+    cartesia_api_key = get("CARTESIA_API_KEY")
+    if tts_provider == "cartesia":
+        if not cartesia_api_key:
+            raise ConfigError("TTS_PROVIDER=cartesia needs CARTESIA_API_KEY to be set.")
+        if not get("TTS_VOICE"):
+            raise ConfigError(
+                "TTS_PROVIDER=cartesia needs TTS_VOICE set to a Cartesia voice id "
+                "(pick one at https://play.cartesia.ai)."
+            )
+
     defaults = Settings(google_api_key="")
     fallback = env.get("GEMINI_FALLBACK_LLM_MODEL")
     return Settings(
@@ -118,6 +134,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         llm_provider=llm_provider,  # type: ignore[arg-type]
         tts_provider=tts_provider,  # type: ignore[arg-type]
         groq_api_key=groq_api_key,
+        cartesia_api_key=cartesia_api_key,
         gemini_llm_model=get("GEMINI_LLM_MODEL") or defaults.gemini_llm_model,
         # Set but empty means "no fallback"; unset means the default.
         gemini_fallback_llm_model=(
@@ -129,5 +146,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         stt_model=get("GEMINI_STT_MODEL") or defaults.stt_model,
         gemini_tts_model=get("GEMINI_TTS_MODEL") or defaults.gemini_tts_model,
         voice_override=get("TTS_VOICE"),
+        piper_length_scale=_positive_float(get("PIPER_LENGTH_SCALE"), "PIPER_LENGTH_SCALE"),
         business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
     )

@@ -3,6 +3,7 @@
 import dataclasses
 
 import pytest
+from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GeminiTTSService
@@ -92,7 +93,40 @@ def test_piper_is_the_default_tts(settings, monkeypatch):
     tts = build_tts(settings)
 
     assert isinstance(tts, PiperTTSService)
-    assert tts.init_settings.voice == "en_US-amy-medium"
+    assert tts.init_settings.voice == "en_US-lessac-medium"
+    assert tts.init_settings.length_scale is None
+
+
+def test_piper_pace_is_passed_through(settings, monkeypatch):
+    monkeypatch.setattr(PiperTTSService, "__init__", _record_init)
+    tts = build_tts(dataclasses.replace(settings, piper_length_scale=0.9))
+
+    assert tts.init_settings.length_scale == 0.9
+
+
+def test_cartesia_provider_builds_cartesia_tts(settings):
+    cartesia = dataclasses.replace(
+        settings, tts_provider="cartesia", cartesia_api_key="test-cartesia", voice_override="v-1"
+    )
+    tts = build_tts(cartesia)
+
+    assert isinstance(tts, CartesiaTTSService)
+    assert tts._settings.voice == "v-1"
+    assert tts._api_key == "test-cartesia"
+
+
+def test_cartesia_without_key_fails(settings):
+    no_key = dataclasses.replace(settings, tts_provider="cartesia", voice_override="v-1")
+
+    with pytest.raises(ValueError, match="CARTESIA_API_KEY"):
+        build_tts(no_key)
+
+
+def test_cartesia_without_voice_fails(settings):
+    no_voice = dataclasses.replace(settings, tts_provider="cartesia", cartesia_api_key="c")
+
+    with pytest.raises(ValueError, match="TTS_VOICE"):
+        build_tts(no_voice)
 
 
 def _record_init(self, *, settings, **_):

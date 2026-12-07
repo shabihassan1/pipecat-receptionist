@@ -218,7 +218,7 @@ def report(result: TurnResult, settings: Settings) -> None:
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--provider", choices=["gemini", "groq"], default=None)
-    parser.add_argument("--tts", choices=["gemini", "piper"], default=None)
+    parser.add_argument("--tts", choices=["gemini", "piper", "cartesia"], default=None)
     parser.add_argument("--question", default="What are your hours?")
     parser.add_argument("--attempts", type=int, default=4)
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")

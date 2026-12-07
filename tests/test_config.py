@@ -13,7 +13,8 @@ def test_defaults_to_gemini():
     assert settings.llm_model == "gemini-3.6-flash"
     assert settings.gemini_fallback_llm_model == "gemini-3.5-flash-lite"
     assert settings.tts_provider == "piper"
-    assert settings.tts_voice == "en_US-amy-medium"
+    assert settings.tts_voice == "en_US-lessac-medium"
+    assert settings.piper_length_scale is None
     assert settings.business_file == DEFAULT_BUSINESS_FILE
 
 
@@ -71,6 +72,31 @@ def test_overrides_from_env():
     assert settings.business_file == Path("other.yaml")
 
 
+def test_cartesia_needs_its_key():
+    with pytest.raises(ConfigError, match="CARTESIA_API_KEY"):
+        load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "cartesia", "TTS_VOICE": "v"})
+
+
+def test_cartesia_needs_a_voice_id():
+    with pytest.raises(ConfigError, match="TTS_VOICE"):
+        load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "cartesia", "CARTESIA_API_KEY": "c"})
+
+
+def test_cartesia_with_key_and_voice():
+    settings = load_settings(
+        {
+            "GOOGLE_API_KEY": "g",
+            "TTS_PROVIDER": "Cartesia",
+            "CARTESIA_API_KEY": "c",
+            "TTS_VOICE": "voice-id",
+        }
+    )
+
+    assert settings.tts_provider == "cartesia"
+    assert settings.cartesia_api_key == "c"
+    assert settings.tts_voice == "voice-id"
+
+
 def test_fallback_model_can_be_changed_or_disabled():
     changed = load_settings({"GOOGLE_API_KEY": "g", "GEMINI_FALLBACK_LLM_MODEL": "gemini-x"})
     disabled = load_settings({"GOOGLE_API_KEY": "g", "GEMINI_FALLBACK_LLM_MODEL": ""})
@@ -79,16 +105,19 @@ def test_fallback_model_can_be_changed_or_disabled():
     assert disabled.gemini_fallback_llm_model is None
 
 
-def test_llm_timeout_from_env():
-    settings = load_settings({"GOOGLE_API_KEY": "g", "LLM_TIMEOUT_SECS": "4"})
+def test_numbers_from_env():
+    settings = load_settings(
+        {"GOOGLE_API_KEY": "g", "PIPER_LENGTH_SCALE": "0.9", "LLM_TIMEOUT_SECS": "4"}
+    )
 
+    assert settings.piper_length_scale == 0.9
     assert settings.llm_timeout_secs == 4.0
 
 
 @pytest.mark.parametrize("value", ["fast", "0", "-1"])
 def test_bad_numbers_are_errors(value):
-    with pytest.raises(ConfigError, match="LLM_TIMEOUT_SECS"):
-        load_settings({"GOOGLE_API_KEY": "g", "LLM_TIMEOUT_SECS": value})
+    with pytest.raises(ConfigError, match="PIPER_LENGTH_SCALE"):
+        load_settings({"GOOGLE_API_KEY": "g", "PIPER_LENGTH_SCALE": value})
 
 
 def test_repr_never_contains_keys():
@@ -97,6 +126,9 @@ def test_repr_never_contains_keys():
             "GOOGLE_API_KEY": "secret-google",
             "LLM_PROVIDER": "groq",
             "GROQ_API_KEY": "secret-groq",
+            "TTS_PROVIDER": "cartesia",
+            "CARTESIA_API_KEY": "secret-cartesia",
+            "TTS_VOICE": "voice-id",
         }
     )
 
