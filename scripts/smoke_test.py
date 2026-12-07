@@ -2,7 +2,7 @@
 
     uv run scripts/smoke_test.py                  # provider from LLM_PROVIDER
     uv run scripts/smoke_test.py --provider groq  # needs GROQ_API_KEY
-    uv run scripts/smoke_test.py --tts piper     # local TTS, no quota
+    uv run scripts/smoke_test.py --tts piper      # local TTS, no quota
     uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
 
 Prints the reply, whether TTS produced audio, and each service's time to first
@@ -66,6 +66,7 @@ class TurnResult:
     total_secs: float | None = None
     llm_ttfb: float | None = None
     tts_ttfb: float | None = None
+    answered_by: str | None = None
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -182,6 +183,7 @@ async def run_turn(question: str, settings: Settings) -> TurnResult:
         await worker.queue_frame(EndFrame())
     await run_task
 
+    result.answered_by = getattr(llm, "last_reply_model", None)
     # A failed request still stops the TTFB timer, so only trust it on success.
     if result.ok:
         result.llm_ttfb = ttfb.first(type(llm).__name__)
@@ -196,6 +198,8 @@ def _fmt(value: float | None) -> str:
 def report(result: TurnResult, settings: Settings) -> None:
     print()
     print(f"LLM:               {settings.llm_provider} ({settings.llm_model})")
+    if result.answered_by and result.answered_by != settings.llm_model:
+        print(f"Answered by:       {result.answered_by} (fallback, the main model failed)")
     print(f"TTS:               {settings.tts_provider} ({settings.tts_voice})")
     print(f"Reply:             {result.reply or '(none)'}")
     print(

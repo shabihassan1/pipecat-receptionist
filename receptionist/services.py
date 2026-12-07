@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
-from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GeminiTTSService
 from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.llm_service import LLMService
@@ -19,6 +18,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 
 from receptionist.config import LLMProvider, Settings, TTSProvider
+from receptionist.resilience import ResilientGoogleLLMService
 
 # Gemini 3.8 TTS models take a style note separately from the spoken text.
 TTS_STYLE = "A friendly, calm small-business receptionist on the phone. Natural pace."
@@ -70,9 +70,14 @@ def build_tts(settings: Settings) -> TTSService:
 
 
 def _build_gemini_llm(settings: Settings, system_prompt: str) -> LLMService:
-    return GoogleLLMService(
+    # A GoogleLLMService that retries a failed request on a fallback model and,
+    # if that fails too, says a short apology instead of going silent. See
+    # receptionist/resilience.py for why Pipecat's own service needs this.
+    return ResilientGoogleLLMService(
         api_key=settings.google_api_key,
-        settings=GoogleLLMService.Settings(
+        fallback_model=settings.gemini_fallback_llm_model,
+        stream_idle_timeout_secs=settings.llm_timeout_secs,
+        settings=ResilientGoogleLLMService.Settings(
             model=settings.gemini_llm_model,
             system_instruction=system_prompt,
         ),

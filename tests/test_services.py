@@ -10,6 +10,7 @@ from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.piper.tts import PiperTTSService
 
 from receptionist.config import Settings
+from receptionist.resilience import ResilientGoogleLLMService
 from receptionist.services import build_llm, build_stt, build_tts
 
 PROMPT = "You are a test receptionist."
@@ -26,6 +27,20 @@ def test_gemini_is_the_default_llm(settings):
     assert isinstance(llm, GoogleLLMService)
     assert llm._settings.model == settings.gemini_llm_model
     assert llm._settings.system_instruction == PROMPT
+
+
+def test_gemini_llm_recovers_through_the_fallback_model(settings):
+    llm = build_llm(settings, PROMPT)
+
+    assert isinstance(llm, ResilientGoogleLLMService)
+    assert llm.attempt_models() == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+    assert llm._stream_idle_timeout_secs == settings.llm_timeout_secs
+
+
+def test_without_a_fallback_the_main_model_is_retried(settings):
+    llm = build_llm(dataclasses.replace(settings, gemini_fallback_llm_model=None), PROMPT)
+
+    assert llm.attempt_models() == ["gemini-3.6-flash", "gemini-3.6-flash"]
 
 
 def test_groq_provider_builds_groq_llm(settings):

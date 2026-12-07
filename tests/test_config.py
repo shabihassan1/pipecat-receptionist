@@ -10,6 +10,8 @@ def test_defaults_to_gemini():
 
     assert settings.llm_provider == "gemini"
     assert settings.llm_model == settings.gemini_llm_model
+    assert settings.llm_model == "gemini-3.6-flash"
+    assert settings.gemini_fallback_llm_model == "gemini-3.5-flash-lite"
     assert settings.tts_provider == "piper"
     assert settings.tts_voice == "en_US-amy-medium"
     assert settings.business_file == DEFAULT_BUSINESS_FILE
@@ -58,20 +60,44 @@ def test_overrides_from_env():
     settings = load_settings(
         {
             "GOOGLE_API_KEY": "g",
-            "GEMINI_LLM_MODEL": "gemini-3.6-flash",
+            "GEMINI_LLM_MODEL": "gemini-3.5-flash",
             "TTS_VOICE": "Puck",
             "BUSINESS_FILE": "other.yaml",
         }
     )
 
-    assert settings.llm_model == "gemini-3.6-flash"
+    assert settings.llm_model == "gemini-3.5-flash"
     assert settings.tts_voice == "Puck"
     assert settings.business_file == Path("other.yaml")
 
 
+def test_fallback_model_can_be_changed_or_disabled():
+    changed = load_settings({"GOOGLE_API_KEY": "g", "GEMINI_FALLBACK_LLM_MODEL": "gemini-x"})
+    disabled = load_settings({"GOOGLE_API_KEY": "g", "GEMINI_FALLBACK_LLM_MODEL": ""})
+
+    assert changed.gemini_fallback_llm_model == "gemini-x"
+    assert disabled.gemini_fallback_llm_model is None
+
+
+def test_llm_timeout_from_env():
+    settings = load_settings({"GOOGLE_API_KEY": "g", "LLM_TIMEOUT_SECS": "4"})
+
+    assert settings.llm_timeout_secs == 4.0
+
+
+@pytest.mark.parametrize("value", ["fast", "0", "-1"])
+def test_bad_numbers_are_errors(value):
+    with pytest.raises(ConfigError, match="LLM_TIMEOUT_SECS"):
+        load_settings({"GOOGLE_API_KEY": "g", "LLM_TIMEOUT_SECS": value})
+
+
 def test_repr_never_contains_keys():
     settings = load_settings(
-        {"GOOGLE_API_KEY": "secret-google", "LLM_PROVIDER": "groq", "GROQ_API_KEY": "secret-groq"}
+        {
+            "GOOGLE_API_KEY": "secret-google",
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": "secret-groq",
+        }
     )
 
     assert "secret" not in repr(settings)
