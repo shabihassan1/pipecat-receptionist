@@ -30,7 +30,7 @@ You need [uv](https://docs.astral.sh/uv/) and a free Gemini API key.
    uv run bot.py
    ```
 
-   The first run downloads the local Piper voice, about 60 MB.
+   The first run downloads the local Piper voice (`en_US-lessac-medium`), about 60 MB.
 
 4. Open <http://localhost:7860/client>, allow the microphone, and click Connect.
    Riley greets you. Ask about hours, prices, the service area or emergencies.
@@ -49,8 +49,8 @@ flowchart LR
     caller([Caller in browser]) -- WebRTC audio --> tin[Transport in]
     tin --> stt[Gemini STT<br/>gemini-3.5-transcribe-live]
     stt --> ua[User aggregator<br/>Silero VAD + turn detection]
-    ua --> llm[LLM<br/>Gemini or Groq]
-    llm --> tts[TTS<br/>Piper or Gemini]
+    ua --> llm[LLM<br/>Gemini with fallback, or Groq]
+    llm --> tts[TTS<br/>Piper, Cartesia or Gemini]
     tts --> tout[Transport out]
     tout -- WebRTC audio --> caller
     tout --> aa[Assistant aggregator]
@@ -62,6 +62,7 @@ flowchart LR
 | `bot.py` | Entry point. Builds the pipeline and runs it under Pipecat's dev runner. |
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
 | `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per swappable part. |
+| `receptionist/resilience.py` | Gemini LLM that retries on a fallback model and never ends in silence. |
 | `receptionist/business.py` | Loads and validates the business facts. |
 | `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy. |
 | `receptionist/prompts.py` | The system prompt, written for speech. |
@@ -78,6 +79,18 @@ Some decisions worth calling out:
   every fact in the file reaches the prompt.
 - **Every service reports latency.** Pipecat metrics are on, and each service's time
   to first byte is logged on every turn, so slow turns can be traced to their cause.
+- **An LLM failure never ends in silence.** Pipecat's `GoogleLLMService` turns a 503
+  "high demand", even one raised after the first words, into a non-fatal error and
+  stops; the caller heard "I am" and then nothing. `ResilientGoogleLLMService` holds
+  streamed text until a sentence is complete (TTS waits for that anyway), retries a
+  failed request once on a fallback model, and if that fails too says "Sorry, I
+  didn't catch that, could you say it again?". A 429 sends the next few minutes of
+  requests to the fallback first. It is a workaround in the bot; Pipecat is unchanged.
+- **Two-part answers stay one turn.** Gemini STT returns "My name is John." and
+  "John Rogers" as two final transcripts, the second about 0.65 to 0.70 s after the
+  caller stops. Pipecat's default wait for it is 0.60 s, so the turn used to end
+  early and the late part interrupted the reply. The bot waits up to 1.0 s; ordinary
+  turns are not slowed, because Gemini marks each final transcript as finalized.
 
 ## Configuration
 
@@ -88,10 +101,14 @@ All settings come from `.env`. See [.env.example](.env.example) for the full lis
 | `GOOGLE_API_KEY` | (required) | Speech-to-text, and the LLM when the provider is Gemini. |
 | `LLM_PROVIDER` | `gemini` | `gemini` or `groq`. |
 | `GROQ_API_KEY` | | Required when `LLM_PROVIDER=groq`. |
-| `TTS_PROVIDER` | `piper` | `piper` (local, no quota) or `gemini`. |
-| `GEMINI_LLM_MODEL` | `gemini-3.5-flash-lite` | `gemini-3.6-flash` also works. |
+| `TTS_PROVIDER` | `piper` | `piper` (local, no quota), `cartesia` or `gemini`. |
+| `CARTESIA_API_KEY` | | Required when `TTS_PROVIDER=cartesia`. |
+| `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | |
+| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Tried once when the main model fails. Empty retries the main model. |
+| `LLM_TIMEOUT_SECS` | `5` | Wait for the LLM's first words before trying the fallback. |
 | `GROQ_LLM_MODEL` | `openai/gpt-oss-120b` | |
-| `TTS_VOICE` | `en_US-amy-medium` / `Kore` | Default depends on the TTS provider. |
+| `TTS_VOICE` | `en_US-lessac-medium` / `Kore` | Default depends on the TTS provider. Required for Cartesia (a voice id). |
+| `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
 
 **Switching the LLM** takes no code changes:
@@ -101,13 +118,22 @@ LLM_PROVIDER=groq
 GROQ_API_KEY=your-groq-key
 ```
 
+**Switching the voice to Cartesia** (hosted, low latency) is the same. Pick a voice
+in the [Cartesia playground](https://play.cartesia.ai) and copy its id:
+
+```
+TTS_PROVIDER=cartesia
+CARTESIA_API_KEY=your-cartesia-key
+TTS_VOICE=your-voice-id
+```
+
 Adding a provider means adding one builder function to the table in
 `receptionist/services.py`.
 
 ## Latency on free tiers
 
-These numbers come from a Windows laptop on 2026-12-07, using free-tier keys. They
-are a baseline, not a benchmark.
+These numbers come from a Windows laptop (8 cores) on 2026-12-07, using free-tier
+keys. They are a baseline, not a benchmark.
 
 **LLM, time to first token** (headless smoke test, "What are your hours?"):
 
@@ -117,24 +143,43 @@ are a baseline, not a benchmark.
 | `gemini-3.6-flash` | 15 | 1.4 s | 0.9 to 2.0 s | none in this run |
 
 The median is fine for conversation. The tail is not: 9 of the 26 flash-lite
-samples took longer than 3 seconds. Pipecat doesn't retry a 503, so the caller
-hears nothing for that turn.
+samples took longer than 3 seconds. That is why `gemini-3.6-flash` is the default
+and flash-lite the fallback. Later the same day `gemini-3.6-flash` ran out of its
+free daily quota (429, `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), and
+every turn was answered by the fallback; about one flash-lite request in five took
+longer than the 5 s timeout. Pipecat doesn't retry a failed LLM request, so the bot
+does (see above).
 
 **Text-to-speech, time to first audio:**
 
 | Provider | TTFB | Limit |
 |---|---|---|
 | Gemini `gemini-3.8-flash-lite-tts` | 0.7 to 0.9 s | Free tier: 3 requests a minute, 10 a day |
-| Piper `en_US-amy-medium` (local CPU) | 0.25 to 0.75 s | None |
+| Piper `en_US-lessac-medium` (local CPU) | 0.05 to 0.55 s, median 0.17 s in calls | None |
 
 Pipecat sends Gemini TTS one request per sentence, so the free tier runs out after
 about three turns of conversation. That is why Piper is the default.
 
+**Piper voices** (same three receptionist sentences, synthesized directly on the CPU):
+
+| Voice | Size | First audio | Real-time factor | Pace |
+|---|---|---|---|---|
+| `en_US-amy-medium` (old default) | 63 MB | 0.40 s | 0.071 | 146 words/min |
+| `en_US-lessac-medium` (default) | 63 MB | 0.22 s | 0.056 | 182 words/min |
+| `en_US-lessac-high` | 114 MB | 1.97 s | 0.439 | 179 words/min |
+| `en_US-ryan-high` | 121 MB | 1.64 s | 0.388 | 187 words/min |
+
+The "high" voices are richer but take about 2 s to start each sentence on this CPU,
+so they are opt-in (`TTS_VOICE=en_US-lessac-high`). Amy was slow (146 words a minute)
+and flat; lessac speaks at a natural phone pace without any pace override.
+
 **End to end**, measured with a scripted WebRTC caller against `uv run bot.py`:
-Gemini STT returned its first transcript in about 0.65 s. The bot started its reply
-2.6 to 5.8 s after the caller stopped speaking, across three calls. The LLM was the
-largest and least predictable share of that time, and turn detection was the
-second largest.
+Gemini STT returned its final transcript 0.59 to 0.71 s after the caller stopped
+(median 0.66 s, 21 turns). In phase 0 the bot started its reply 2.6 to 5.8 s after
+the caller stopped speaking. With shorter replies, the lessac voice and the turn
+fixes, the last call took 1.8 to 2.6 s across four questions, a two-part answer
+stayed one turn, and the bot stopped talking 0.6 s after the caller talked over it.
+The LLM is still the largest and least predictable share of that time.
 
 The conclusion for now: free tiers are fine for building and testing the bot's
 logic, but not for natural real-time calls. The LLM, and now the voice, are
@@ -147,7 +192,7 @@ swappable by config for that reason.
   same slot. Conversation structure with Pipecat Flows.
 - **Phase 2: real-call behavior.** Prompts on silence and a polite hang-up,
   recovery after interruptions and noise, and a warm transfer to a human behind
-  uninterruptible "please hold" speech. Retries or a fallback LLM for 503s.
+  uninterruptible "please hold" speech.
 - **Phase 3: phone.** A real number through Twilio, with the same `bot.py`.
 - **Phase 4: reliability.** Scripted and simulated-caller evals in CI, call logs
   with per-turn latency, and a demo recording.
