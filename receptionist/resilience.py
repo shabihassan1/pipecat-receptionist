@@ -25,6 +25,9 @@ here, in the bot, without changing Pipecat:
    timeout), it is sent once more to a fallback model. A 429 (quota or rate
    limit) also puts the main model aside for a while, so later turns go
    straight to the fallback instead of paying for a request that will fail.
+   The attempts share a time budget of twice the per-attempt timeout: the
+   last one gets whatever is left, so a main model that fails fast leaves the
+   fallback more time rather than ending in an early apology.
 3. If every attempt fails, the bot says a short fixed apology, so the caller
    knows to repeat themselves.
 4. A failure after the first sentence was released ends the reply after the
@@ -129,6 +132,8 @@ class ResilientGoogleLLMService(GoogleLLMService):
         self._main_model_resting_until = 0.0
         # Which model produced the last reply, or None if none did.
         self.last_reply_model: str | None = None
+        # The per-attempt wait for the first chunk, as configured.
+        self._attempt_timeout_secs = self._stream_idle_timeout_secs
 
     def attempt_models(self) -> list[str]:
         """The models to try for the next request, in order."""
@@ -143,10 +148,15 @@ class ResilientGoogleLLMService(GoogleLLMService):
         main = self._settings.model
         self.last_reply_model = None
         last_error: BaseException | None = None
+        timeout = self._attempt_timeout_secs
+        deadline = time.monotonic() + 2 * timeout if timeout else None
         for attempt, model in enumerate(models, start=1):
             # The parent reads the model from settings when it builds the request
             # and when it labels metrics, so point it at this attempt's model.
             self._settings.model = model
+            if deadline and attempt == len(models):
+                # The last chance before the apology gets the rest of the budget.
+                self._stream_idle_timeout_secs = max(timeout, deadline - time.monotonic())
             held: list[GenerateContentResponse] = []
             held_text = ""
             released = False
@@ -197,6 +207,7 @@ class ResilientGoogleLLMService(GoogleLLMService):
                 # Put the main model back unless a settings update changed it meanwhile.
                 if self._settings.model == model:
                     self._settings.model = main
+                self._stream_idle_timeout_secs = timeout
 
         # Every attempt failed before the caller heard anything.
         await self.push_error(

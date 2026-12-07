@@ -44,12 +44,14 @@ class ScriptedAPI:
     def __init__(self, *scripts):
         self.scripts = list(scripts)
         self.models: list[str] = []
+        self.timeouts: list[float] = []
 
     def install(self, monkeypatch):
         api = self
 
         async def fake_stream_response(service, context):
             api.models.append(service._settings.model)
+            api.timeouts.append(service._stream_idle_timeout_secs)
             for item in api.scripts.pop(0):
                 if isinstance(item, BaseException):
                     raise item
@@ -63,6 +65,7 @@ def make_llm(fallback=FALLBACK) -> ResilientGoogleLLMService:
     return ResilientGoogleLLMService(
         api_key="test-key",
         fallback_model=fallback,
+        stream_idle_timeout_secs=5.0,
         settings=ResilientGoogleLLMService.Settings(model=MAIN, system_instruction="test"),
     )
 
@@ -176,6 +179,18 @@ def test_a_quota_error_sends_later_requests_to_the_fallback_first(monkeypatch):
 
     assert text == "Second."
     assert api.models == [MAIN, FALLBACK, FALLBACK]
+
+
+def test_a_fast_failure_leaves_the_fallback_the_rest_of_the_budget(monkeypatch):
+    api = ScriptedAPI([quota_error()], ["Hello."]).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))
+
+    # The budget is twice the 5 s timeout; the 429 came back almost at once.
+    assert api.timeouts[0] == 5.0
+    assert 9.5 < api.timeouts[1] <= 10.0
+    assert llm._stream_idle_timeout_secs == 5.0
 
 
 def test_the_main_model_is_restored_after_each_attempt(monkeypatch):
