@@ -1,0 +1,105 @@
+"""Runtime settings, read from environment variables.
+
+Everything that differs between environments (keys, providers, models, voice)
+lives here, so the rest of the code never touches ``os.environ`` directly.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+LLMProvider = Literal["gemini", "groq"]
+TTSProvider = Literal["gemini", "piper"]
+SUPPORTED_LLM_PROVIDERS: tuple[LLMProvider, ...] = ("gemini", "groq")
+SUPPORTED_TTS_PROVIDERS: tuple[TTSProvider, ...] = ("gemini", "piper")
+
+DEFAULT_VOICES: dict[TTSProvider, str] = {"gemini": "Kore", "piper": "en_US-amy-medium"}
+DEFAULT_BUSINESS_FILE = Path(__file__).resolve().parent.parent / "data" / "business.yaml"
+
+
+class ConfigError(ValueError):
+    """Raised when the environment does not describe a usable configuration."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Everything the bot needs to build its services and prompt."""
+
+    google_api_key: str
+    llm_provider: LLMProvider = "gemini"
+    tts_provider: TTSProvider = "piper"
+    groq_api_key: str | None = None
+    gemini_llm_model: str = "gemini-3.5-flash-lite"
+    groq_llm_model: str = "openai/gpt-oss-120b"
+    stt_model: str = "gemini-3.5-transcribe-live"
+    gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
+    voice_override: str | None = None
+    business_file: Path = DEFAULT_BUSINESS_FILE
+
+    @property
+    def llm_model(self) -> str:
+        """The model name for whichever LLM provider is active."""
+        return self.groq_llm_model if self.llm_provider == "groq" else self.gemini_llm_model
+
+    @property
+    def tts_voice(self) -> str:
+        """``TTS_VOICE`` if set, otherwise the active TTS provider's default voice."""
+        return self.voice_override or DEFAULT_VOICES[self.tts_provider]
+
+    def __repr__(self) -> str:
+        # Keep keys out of logs and tracebacks.
+        return (
+            f"Settings(llm={self.llm_provider}/{self.llm_model}, stt={self.stt_model}, "
+            f"tts={self.tts_provider}/{self.tts_voice}, business_file={self.business_file.name})"
+        )
+
+
+def _choice(value: str | None, default: str, allowed: tuple[str, ...], name: str) -> str:
+    choice = (value or default).lower()
+    if choice not in allowed:
+        raise ConfigError(f"{name}={choice!r} is not supported. Use one of: {', '.join(allowed)}.")
+    return choice
+
+
+def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+    """Build ``Settings`` from an environment mapping (``os.environ`` by default).
+
+    Raises:
+        ConfigError: if a required key is missing or a provider is unknown.
+    """
+    env = os.environ if env is None else env
+
+    def get(name: str) -> str | None:
+        value = env.get(name, "").strip()
+        return value or None
+
+    google_api_key = get("GOOGLE_API_KEY")
+    if not google_api_key:
+        raise ConfigError(
+            "GOOGLE_API_KEY is not set. Copy .env.example to .env and add your Gemini key."
+        )
+
+    llm_provider = _choice(get("LLM_PROVIDER"), "gemini", SUPPORTED_LLM_PROVIDERS, "LLM_PROVIDER")
+    tts_provider = _choice(get("TTS_PROVIDER"), "piper", SUPPORTED_TTS_PROVIDERS, "TTS_PROVIDER")
+
+    groq_api_key = get("GROQ_API_KEY")
+    if llm_provider == "groq" and not groq_api_key:
+        raise ConfigError("LLM_PROVIDER=groq needs GROQ_API_KEY to be set.")
+
+    defaults = Settings(google_api_key="")
+    return Settings(
+        google_api_key=google_api_key,
+        llm_provider=llm_provider,  # type: ignore[arg-type]
+        tts_provider=tts_provider,  # type: ignore[arg-type]
+        groq_api_key=groq_api_key,
+        gemini_llm_model=get("GEMINI_LLM_MODEL") or defaults.gemini_llm_model,
+        groq_llm_model=get("GROQ_LLM_MODEL") or defaults.groq_llm_model,
+        stt_model=get("GEMINI_STT_MODEL") or defaults.stt_model,
+        gemini_tts_model=get("GEMINI_TTS_MODEL") or defaults.gemini_tts_model,
+        voice_override=get("TTS_VOICE"),
+        business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
+    )

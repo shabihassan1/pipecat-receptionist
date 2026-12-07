@@ -1,0 +1,74 @@
+# Northside Plumbing is a fictional business. Every name, number and address
+# here is made up for this demo. 555-01xx numbers are reserved for fiction.
+
+name: Northside Plumbing
+receptionist_name: Riley
+phone: "(555) 010-4477"
+address: 2140 Larch Street, Unit 3, Brookfield
+website: northsideplumbing.example
+
+greeting: >-
+  Thanks for calling Northside Plumbing, this is Riley. How can I help you today?
+
+hours:
+  - days: Monday to Friday
+    open: "7:00 AM"
+    close: "6:00 PM"
+  - days: Saturday
+    open: "8:00 AM"
+    close: "2:00 PM"
+  - days: Sunday
+    closed: true
+
+service_area:
+  summary: Brookfield and towns within about 20 miles.
+  towns:
+    - Brookfield
+    - Elm Grove
+    - Cedar Falls
+    - Millbrook
+    - Westhaven
+  outside_area: >-
+    Outside these towns we may still help with larger jobs. Take a message and
+    someone will call back to confirm.
+
+services:
+  - name: Drain cleaning
+    price: $125 to $250
+  - name: Leak detection and repair
+    price: $150 to $450
+  - name: Water heater repair
+    price: $175 to $500
+  - name: Water heater replacement
+    price: $1,400 to $3,200, installed
+  - name: Toilet repair or replacement
+    price: $120 to $600
+  - name: Faucet and fixture installation
+    price: $110 to $350
+  - name: Sewer line camera inspection
+    price: $275 flat
+
+pricing_notes:
+  - Every visit has a $79 diagnostic fee, waived if we do the repair.
+  - Prices are ranges. The technician gives a firm quote on site before starting work.
+  - Free estimates for larger projects such as repiping or remodels.
+
+emergency:
+  available: true
+  hours: 24 hours a day, 7 days a week
+  surcharge: $95 after-hours fee, on top of the usual price
+  counts_as_emergency:
+    - burst or leaking pipes that cannot be shut off
+    - sewage backing up into the home
+    - no water to the whole home
+    - a gas smell near a water heater
+  caller_safety: >-
+    If water is leaking, turn off the main water shutoff valve if it is safe to
+    do so. If you smell gas, leave the building and call the gas company or 911
+    first.
+
+policies:
+  - Licensed and insured. All work carries a one-year labor warranty.
+  - We accept cash, check and all major cards.
+  - Appointments come with a two-hour arrival window, and the technician calls
+    about 30 minutes before arriving.
