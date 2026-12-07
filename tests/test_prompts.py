@@ -47,3 +47,18 @@ def test_prompt_has_no_markdown_of_its_own(prompt):
     assert "#" not in prompt
     assert "**" not in prompt
     assert "|" not in prompt
+
+
+def test_prompt_asks_for_short_direct_replies(prompt):
+    # Long replies were the main cost on the first live call: one three-sentence
+    # answer took 11 seconds to speak.
+    lowered = prompt.lower()
+    assert "one or two short sentences" in lowered
+    assert "thirty words at most" in lowered
+    assert "answer only what was asked" in lowered
+    assert "no filler" in lowered
+    assert "at most one question" in lowered
+
+
+def test_prompt_asks_to_repeat_rather_than_guess(prompt):
+    assert "ask them to repeat it instead of guessing" in prompt.lower()
