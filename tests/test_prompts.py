@@ -42,6 +42,12 @@ def test_prompt_is_written_for_voice(prompt):
     assert "never offer to" in lowered
 
 
+def test_prompt_never_offers_to_schedule(prompt):
+    # The bot can't book yet, and the fallback model kept asking
+    # "Would you like to schedule a visit?" without this rule.
+    assert "never ask whether the caller wants to schedule" in prompt.lower()
+
+
 def test_prompt_has_no_markdown_of_its_own(prompt):
     # The prompt models the style it asks for: no headings, bold or tables.
     assert "#" not in prompt
@@ -57,7 +63,7 @@ def test_prompt_asks_for_short_direct_replies(prompt):
     assert "thirty words at most" in lowered
     assert "answer only what was asked" in lowered
     assert "no filler" in lowered
-    assert "at most one question" in lowered
+    assert "at most one, at the end" in lowered
 
 
 def test_prompt_asks_to_repeat_rather_than_guess(prompt):
