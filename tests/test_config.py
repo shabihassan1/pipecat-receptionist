@@ -1,0 +1,78 @@
+from pathlib import Path
+
+import pytest
+
+from receptionist.config import DEFAULT_BUSINESS_FILE, ConfigError, load_settings
+
+
+def test_defaults_to_gemini():
+    settings = load_settings({"GOOGLE_API_KEY": "test-key"})
+
+    assert settings.llm_provider == "gemini"
+    assert settings.llm_model == settings.gemini_llm_model
+    assert settings.tts_provider == "piper"
+    assert settings.tts_voice == "en_US-amy-medium"
+    assert settings.business_file == DEFAULT_BUSINESS_FILE
+
+
+def test_missing_google_key_is_an_error():
+    with pytest.raises(ConfigError, match="GOOGLE_API_KEY"):
+        load_settings({})
+
+
+def test_blank_google_key_is_an_error():
+    with pytest.raises(ConfigError, match="GOOGLE_API_KEY"):
+        load_settings({"GOOGLE_API_KEY": "   "})
+
+
+def test_provider_is_case_insensitive():
+    settings = load_settings({"GOOGLE_API_KEY": "g", "LLM_PROVIDER": "GROQ", "GROQ_API_KEY": "q"})
+
+    assert settings.llm_provider == "groq"
+    assert settings.llm_model == settings.groq_llm_model
+
+
+def test_unknown_provider_is_an_error():
+    with pytest.raises(ConfigError, match="not supported"):
+        load_settings({"GOOGLE_API_KEY": "g", "LLM_PROVIDER": "openai"})
+
+
+def test_gemini_tts_has_its_own_default_voice():
+    settings = load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "Gemini"})
+
+    assert settings.tts_provider == "gemini"
+    assert settings.tts_voice == "Kore"
+
+
+def test_unknown_tts_provider_is_an_error():
+    with pytest.raises(ConfigError, match="TTS_PROVIDER"):
+        load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "nope"})
+
+
+def test_groq_needs_its_key():
+    with pytest.raises(ConfigError, match="GROQ_API_KEY"):
+        load_settings({"GOOGLE_API_KEY": "g", "LLM_PROVIDER": "groq"})
+
+
+def test_overrides_from_env():
+    settings = load_settings(
+        {
+            "GOOGLE_API_KEY": "g",
+            "GEMINI_LLM_MODEL": "gemini-3.6-flash",
+            "TTS_VOICE": "Puck",
+            "BUSINESS_FILE": "other.yaml",
+        }
+    )
+
+    assert settings.llm_model == "gemini-3.6-flash"
+    assert settings.tts_voice == "Puck"
+    assert settings.business_file == Path("other.yaml")
+
+
+def test_repr_never_contains_keys():
+    settings = load_settings(
+        {"GOOGLE_API_KEY": "secret-google", "LLM_PROVIDER": "groq", "GROQ_API_KEY": "secret-groq"}
+    )
+
+    assert "secret" not in repr(settings)
+    assert "secret" not in str(settings)
