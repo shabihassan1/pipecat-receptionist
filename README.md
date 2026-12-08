@@ -30,7 +30,7 @@ You need [uv](https://docs.astral.sh/uv/) and a free Gemini API key.
    uv run bot.py
    ```
 
-   The first run downloads the local Piper voice (`en_US-lessac-medium`), about 60 MB.
+   The first run downloads the local Piper voice (`en_US-kristin-medium`), about 64 MB.
 
 4. Open <http://localhost:7860/client>, allow the microphone, and click Connect.
    Riley greets you. Ask about hours, prices, the service area or emergencies.
@@ -115,7 +115,7 @@ All settings come from `.env`. See [.env.example](.env.example) for the full lis
 | `LLM_TIMEOUT_SECS` | `5` | Wait for the LLM's first words before trying the fallback. |
 | `LLM_COOLDOWN_SECS` | `60` | After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
 | `GROQ_LLM_MODEL` | `openai/gpt-oss-120b` | |
-| `TTS_VOICE` | `en_US-lessac-medium` / `Kore` | Default depends on the TTS provider. Required for Cartesia (a voice id). |
+| `TTS_VOICE` | `en_US-kristin-medium` / `Kore` | Default depends on the TTS provider. Required for Cartesia (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
 
@@ -168,18 +168,21 @@ does (see above).
 Pipecat sends Gemini TTS one request per sentence, so the free tier runs out after
 about three turns of conversation. That is why Piper is the default.
 
-**Piper voices** (same three receptionist sentences, synthesized directly on the CPU):
+**Piper voices** (the same three receptionist sentences, synthesized directly on the
+CPU, three rounds; 2026-12-08):
 
-| Voice | Size | First audio | Real-time factor | Pace |
-|---|---|---|---|---|
-| `en_US-amy-medium` (old default) | 63 MB | 0.40 s | 0.071 | 146 words/min |
-| `en_US-lessac-medium` (default) | 63 MB | 0.22 s | 0.056 | 182 words/min |
-| `en_US-lessac-high` | 114 MB | 1.97 s | 0.439 | 179 words/min |
-| `en_US-ryan-high` | 121 MB | 1.64 s | 0.388 | 187 words/min |
+| Voice | Training data | Size | First audio (median / max) | Real-time factor | Pace |
+|---|---|---|---|---|---|
+| `en_US-kristin-medium` (default) | LibriVox, public domain | 64 MB | 0.28 / 0.48 s | 0.049 | 173 words/min |
+| `en_US-ljspeech-medium` | LJ Speech, public domain | 64 MB | 0.56 / 0.75 s | 0.074 | 172 words/min |
+| `en_US-ljspeech-high` | LJ Speech, public domain | 114 MB | 1.91 / 3.39 s | 0.333 | 180 words/min |
+| `en_US-lessac-medium` (earlier default) | Blizzard 2013 Lessac, research license | 63 MB | 0.22 / 0.39 s | 0.044 | 194 words/min |
 
-The "high" voices are richer but take about 2 s to start each sentence on this CPU,
-so they are opt-in (`TTS_VOICE=en_US-lessac-high`). Amy was slow (146 words a minute)
-and flat; lessac speaks at a natural phone pace without any pace override.
+Kristin is the default: a US English female voice, quick to start, at a natural
+phone pace, and trained on public-domain recordings. Lessac is slightly faster to
+start, but its dataset's license is a research license, a poor default for a
+public project. The "high" voices are richer but take about 2 s to start each
+sentence on this CPU. Any Piper voice works with `TTS_VOICE`.
 
 **End to end**, measured with a scripted WebRTC caller against `uv run bot.py`:
 Gemini STT returned its final transcript 0.59 to 0.71 s after the caller stopped

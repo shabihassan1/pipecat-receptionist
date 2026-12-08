@@ -18,7 +18,9 @@ SUPPORTED_LLM_PROVIDERS: tuple[LLMProvider, ...] = ("gemini", "groq")
 SUPPORTED_TTS_PROVIDERS: tuple[TTSProvider, ...] = ("gemini", "piper", "cartesia")
 
 # Cartesia has no default: its voices are ids you pick in the Cartesia playground.
-DEFAULT_VOICES: dict[TTSProvider, str] = {"gemini": "Kore", "piper": "en_US-lessac-medium"}
+# The Piper default is trained on public-domain recordings (LibriVox), so the voice
+# carries no dataset restrictions. See "Third-party licenses" in the README.
+DEFAULT_VOICES: dict[TTSProvider, str] = {"gemini": "Kore", "piper": "en_US-kristin-medium"}
 DEFAULT_BUSINESS_FILE = Path(__file__).resolve().parent.parent / "data" / "business.yaml"
 
 
@@ -52,7 +54,7 @@ class Settings:
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     voice_override: str | None = None
     # Piper speaking pace: below 1.0 is faster than the voice's natural pace.
-    # None keeps the voice's own pace (en_US-lessac-medium speaks at about 180
+    # None keeps the voice's own pace (en_US-kristin-medium speaks at about 170
     # words a minute, a natural phone pace).
     piper_length_scale: float | None = None
     business_file: Path = DEFAULT_BUSINESS_FILE

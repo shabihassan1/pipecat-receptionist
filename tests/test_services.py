@@ -94,7 +94,7 @@ def test_piper_is_the_default_tts(settings, monkeypatch):
     tts = build_tts(settings)
 
     assert isinstance(tts, PiperTTSService)
-    assert tts.init_settings.voice == "en_US-lessac-medium"
+    assert tts.init_settings.voice == "en_US-kristin-medium"
     assert tts.init_settings.length_scale is None
 
 

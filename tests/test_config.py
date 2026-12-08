@@ -13,7 +13,7 @@ def test_defaults_to_gemini():
     assert settings.llm_model == "gemini-3.6-flash"
     assert settings.gemini_fallback_llm_model == "gemini-3.5-flash-lite"
     assert settings.tts_provider == "piper"
-    assert settings.tts_voice == "en_US-lessac-medium"
+    assert settings.tts_voice == "en_US-kristin-medium"
     assert settings.piper_length_scale is None
     assert settings.business_file == DEFAULT_BUSINESS_FILE
 
