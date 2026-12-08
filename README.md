@@ -485,7 +485,7 @@ and with Cartesia). A stall on the first attempt adds the 5 s timeout. On
 2026-12-07 a two-part answer stayed one turn, and the bot stopped talking 0.6 s
 after the caller talked over it.
 
-**Tool-calling turns** (booking calls, 2026-12-08, 18:56 to 19:25 UTC, free-tier
+**Tool-calling turns** (booking calls, 2026-12-08, 18:56 to 19:33 UTC, free-tier
 Gemini; scripted text calls with `scripts/booking_call.py` unless noted). A turn
 that moves the call to its next step costs two LLM requests: one that returns the
 tool call, and one for the next step's first words. The tool itself takes 5 to 20
@@ -494,13 +494,12 @@ request:
 
 | Turn | LLM requests | First words after the caller's turn, when no request took over 4 s |
 |---|---|---|
-| Plain reply (a question, an answer) | 1 | 1.0 to 3.6 s (7 turns) |
-| Tool call that moves to a step where the model speaks next (start a booking, record details) | 2 | 2.0 to 3.1 s (6 turns, some measured before the change below) |
-| Tool call that moves to a step that opens with fixed words (a booking or cancellation saved) | 1 | 0.7 to 1.1 s (3 turns) |
+| Plain reply (a question, an answer) | 1 | 0.6 to 3.6 s (10 turns) |
+| Tool call that moves to a step where the model speaks next (start a booking, record details, or, in earlier runs, hold a window) | 2 | 2.0 to 3.1 s (6 turns) |
+| Tool call that moves to a step that opens with fixed words (the read-back after a hold; a booking or cancellation saved) | 1 | 0.7 to 1.1 s (5 turns) |
 
-Since those runs, holding a window, finding a booking and starting a cancellation
-or a move also open with fixed words (the read-back and the confirmation
-questions), so those turns take one LLM request too.
+Finding a booking and starting a cancellation or a move now open with fixed words
+too, so they also take one LLM request; they weren't measured after that change.
 
 That evening was a bad one: `gemini-3.6-flash` returned 429 on nearly every
 request, and `gemini-3.5-flash-lite` stalled past the 5 s timeout on about half.
