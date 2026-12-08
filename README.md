@@ -8,9 +8,10 @@ nine calls out of ten still loses the tenth caller, books them twice, or goes si
 when the model is slow. This project builds one in the open, with reliability as the
 point: every behavior should be measured and, eventually, tested in CI.
 
-This is phase 0. The bot runs in the browser, greets the caller, and answers
-questions about the business from a single facts file. It doesn't book yet. It
-offers to take a message instead.
+The bot runs in the browser. It answers questions about the business from a
+single facts file, and it books, reschedules and cancels visits against a real
+calendar, where two callers can never get the same slot (see
+[Booking](#booking)). Emergencies get safety advice and an urgent callback.
 
 ## Quickstart
 
@@ -33,19 +34,26 @@ You need [uv](https://docs.astral.sh/uv/) and a free Gemini API key.
    The first run downloads the local Piper voice (`en_US-kristin-medium`), about 64 MB.
 
 4. Open <http://localhost:7860/client>, allow the microphone, and click Connect.
-   Riley greets you. Ask about hours, prices, the service area or emergencies.
+   Riley greets you. Ask about hours, prices or the service area, or book a visit.
+   Bookings go to `data/bookings.db`, created on the first run.
 
 The default voice runs locally and needs no account. For a more natural-sounding
 call, switch to Cartesia (see [Voices](#voices)). Already pay for OpenAI, Anthropic,
 Deepgram, ElevenLabs or Groq? Choose them in `.env` instead (see
 [Providers](#providers-bring-your-own-key)).
 
-To check the LLM and voice without a microphone, run one text turn headlessly:
+To check the LLM and voice without a microphone, run one text turn, or a whole
+call with a scripted caller, headlessly:
 
 ```
 uv run scripts/smoke_test.py
 uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
+uv run scripts/booking_call.py                        # book a visit, turn by turn
+uv run scripts/booking_call.py --scenario reschedule  # or cancel
+uv run scripts/booking_call.py --interactive          # you type the caller's lines
 ```
+
+`booking_call.py` uses a throwaway calendar, so it never touches real bookings.
 
 ## Architecture
 
@@ -60,6 +68,10 @@ flowchart LR
     tout -- WebRTC audio --> caller
     tout --> aa[Assistant aggregator]
     facts[(data/business.yaml)] -. system prompt .-> llm
+    flow[Pipecat Flows<br/>one step's task and tools at a time] -. task, tools .-> llm
+    llm -- tool calls --> tools[Tool handlers<br/>validate every argument]
+    tools --> cal[(Calendar<br/>SQLite, data/bookings.db)]
+    tools -- next step --> flow
 ```
 
 | File | Role |
@@ -68,11 +80,16 @@ flowchart LR
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
 | `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per part, one builder per provider. |
 | `receptionist/resilience.py` | Gemini LLM that retries on a fallback model, sets a stalling model aside, and never ends in silence. |
-| `receptionist/business.py` | Loads and validates the business facts. |
-| `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy. |
-| `receptionist/prompts.py` | The system prompt, written for speech. |
+| `receptionist/business.py` | Loads and validates the business facts and booking rules. |
+| `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy, booking rules. |
+| `receptionist/prompts.py` | The system prompt, written for speech, with today's date. |
+| `receptionist/booking/flow.py` | The call as a Pipecat Flow: the steps, their tools, and the tool handlers. |
+| `receptionist/booking/speech.py` | Windows, phone numbers and codes in words, and caller words back into data. |
+| `receptionist/calendar/` | The calendar: which windows exist, and the SQLite store that never overbooks them. |
 | `receptionist/metrics.py` | Logs each service's time to first byte, every turn. |
+| `receptionist/text_call.py` | Runs a call on typed turns, for tests and the scripted caller. |
 | `scripts/smoke_test.py` | One headless turn through the real LLM and TTS, with timings. |
+| `scripts/booking_call.py` | A whole call through the real LLM with a scripted (or typed) caller, with per-turn latency. |
 
 Some decisions worth calling out:
 
@@ -106,6 +123,199 @@ Some decisions worth calling out:
   turns are not slowed, because Gemini marks each final transcript as finalized.
   This applies to Gemini STT only. Deepgram and Groq keep Pipecat's measured waits.
 
+## Booking
+
+Riley books visits into two-hour arrival windows ("between 8 and 10 in the
+morning"), the way trades book. Each window has room for as many visits as there
+are technicians working it, two by default. Callers can book, reschedule and
+cancel, and two callers can never be given the same place. This section explains
+how.
+
+### The problem: check, then act
+
+Two callers ring at the same moment and both ask for Wednesday 8 to 10, which has
+one place left:
+
+```
+Caller A: "Is Wednesday 8 to 10 free?"   the bot checks: free
+Caller B: "Is Wednesday 8 to 10 free?"   the bot checks: free
+Caller A: "Book it."                     the bot writes booking A
+Caller B: "Book it."                     the bot writes booking B   <- one too many
+```
+
+The check was true when it ran, and false by the time the bot acted on it. On a
+phone call the gap between the two isn't milliseconds: it's 30 to 60 seconds of
+"can I get your name?". Checking more carefully doesn't help. The write itself has
+to be the check.
+
+### Holds: reserving a window while the caller finishes
+
+A good receptionist says "I'll pencil you in for Wednesday 8 to 10" before taking
+the last details. The bot does the same:
+
+1. When the caller picks a window, the bot places a **hold** on one place in it,
+   for five minutes. Other callers no longer see that place as free.
+2. The bot reads the details back.
+3. When the caller says yes, the bot **confirms** the hold: it checks the hold
+   still belongs to this call and hasn't expired, and turns it into a booking with
+   a short confirmation code ("K as in kilo, 7, P as in papa, 3").
+
+If the caller hangs up or changes their mind, the hold simply runs out. A place
+counts as taken when it has a confirmed booking or a hold that hasn't expired, so
+no cleanup job is needed: an expired hold stops counting by itself. (A caller who
+hangs up gets their hold released straight away anyway.)
+
+Caller B in the example now hears "Sorry, that one was just booked. I have 10 to
+noon, or Thursday 8 to 10." That's the right outcome.
+
+### One transaction does the check and the write
+
+The calendar is a SQLite file. Every change runs as one **transaction**, a group
+of steps that happens all or nothing, as if nobody else touched the data
+meanwhile:
+
+```sql
+BEGIN IMMEDIATE;   -- take the write lock now; another writer waits here
+SELECT COUNT(*) FROM appointments
+ WHERE slot_start = :window
+   AND (status = 'confirmed' OR (status = 'held' AND hold_expires_at > :now));
+-- only if that count is below the window's capacity:
+INSERT INTO appointments (..., status, hold_expires_at, call_id) VALUES (..., 'held', ...);
+COMMIT;
+```
+
+`BEGIN IMMEDIATE` takes SQLite's write lock at the start, so two of these can
+never interleave: caller B's transaction waits until caller A's has committed,
+then counts A's hold. Rescheduling is one transaction too: it confirms the new
+window and cancels the old booking together, so the caller never ends up with two
+bookings, or none.
+
+As a second line of defense, a **trigger** (a rule the database enforces on every
+write) refuses a confirmed booking beyond a window's capacity, whatever the code
+does.
+
+The bot runs on asyncio, and the same event loop carries the caller's audio. A
+database write can wait for another writer's lock, so each calendar call runs in
+a worker thread with `asyncio.to_thread`, on its own connection. SQLite's WAL mode
+lets reads go on during a write, and a busy timeout makes a writer wait for the
+lock instead of failing. These calls take milliseconds, so they are ordinary tool
+calls: the bot waits for the result before it speaks.
+
+### The race test
+
+`tests/test_calendar_race.py` is the test that backs the claim. Sixteen callers,
+each on its own database connection, try to hold places in the same window at the
+same instant (a barrier releases them together), round after round:
+
+| Contest | Rounds | Result every round |
+|---|---|---|
+| 16 threads race for an empty window (capacity 2), or for its last place | 40 | exactly 2 holds (or exactly 1), then all of them confirm |
+| Expired holders try to confirm while 8 new callers race for the same places | 20 | the new callers get exactly 2, the expired holders get none |
+| 16 asyncio tasks, through the bot's own `asyncio.to_thread` wrapper | 20 | exactly 2 |
+| 6 separate processes, sharing nothing but the database file | 20 | exactly 2 |
+
+A race test that always passes might just not be racing. So the same contest also
+runs against a deliberately broken calendar that checks for room in one step and
+writes in another. It overbooks: in a 30-round run on a Windows laptop, it handed
+out all 16 places in a two-technician window in 29 rounds. The real calendar gave
+out exactly 2 in all 30. The test fails if the broken one ever stops overbooking.
+
+Other tests use a fake clock to expire holds without waiting, and cover confirming
+an expired hold or another call's hold, the lead time and booking horizon,
+finding, cancelling, and a reschedule that fails halfway and must change nothing.
+
+### The conversation, one step at a time
+
+With one big prompt and every tool available at once, an LLM can skip steps: book
+before it has the address, or cancel on a misheard "yes". So the call runs as a
+[Pipecat Flow](https://docs.pipecat.ai/guides/features/pipecat-flows). Each step
+(a **node**) has a short task and only the tools that make sense there, and the
+code decides where each tool leads:
+
+```mermaid
+flowchart LR
+    triage([Triage<br/>questions answered here]) -- start_booking --> issue[The problem]
+    issue --> contact[Name, phone, address]
+    contact --> offer[Offer windows<br/>check_availability, hold_slot]
+    offer -- hold_slot --> readback[Read back<br/>confirm_booking]
+    readback --> wrap([Wrap up])
+    triage -- manage_booking --> find[Find by phone]
+    find --> existing[Read the booking back]
+    existing -- start_reschedule --> offer
+    offer -- hold_slot, when moving --> move[Confirm the move<br/>confirm_reschedule]
+    move --> wrap
+    existing -- start_cancellation --> cancel[Confirm cancelling<br/>confirm_cancellation]
+    cancel --> wrap
+    triage -- take_message --> callback[Callback details]
+    callback --> wrap
+    any((Any step)) -- report_emergency --> emergency[Safety advice,<br/>urgent callback]
+    emergency --> wrap
+    wrap -. anything else? .-> issue
+    wrap -.-> find
+```
+
+- **`confirm_booking` exists only in the read-back step**, which the call reaches
+  only after the details are recorded and a window is held. Cancelling waits for an
+  explicit yes in its own step too.
+- **The LLM is never trusted with the rules.** Every tool handler validates its
+  arguments: a window must be a real one the business offers, inside the lead time
+  and the two-week horizon; only bookings this call looked up can be cancelled or
+  moved. A phone number must have ten digits, and the caller must actually have
+  said them (a number read out over several turns counts). In a live test, a model
+  given only a name filled in the business's own number and address from its
+  prompt; now that is refused and the model is told to ask. Hold ids never pass
+  through the model: they stay on the server, tied to the call.
+- **Code does the date arithmetic.** The prompt carries today's date in the
+  business's time zone, so the model can turn "tomorrow" into a date. The tools
+  hand back each window ready to say ("tomorrow, Wednesday the 9th, between 8 and
+  10 in the morning"), at most three at a time.
+- **What was done is said by code.** Once a booking, a move, a cancellation or a
+  callback is saved, the bot says so in fixed words ("You're booked for tomorrow,
+  Wednesday the 9th, between 8 and 10 in the morning. Your confirmation code is K
+  as in kilo, 7, ..."), not through the LLM. It's the one thing the caller must
+  hear. In a live test run the model failed at exactly that moment, and the caller
+  heard "could you say that once more?" instead of their code. Fixed words also
+  save an LLM request on that turn.
+- **Inside a step the model still talks naturally,** so "actually, make it
+  Thursday" works.
+- **Phone numbers are read back digit by digit**, in groups, because callers
+  pause mid-number and speech-to-text can drop digits; the read-back is where a
+  wrong number gets caught.
+- **Emergencies don't book.** They get the safety advice and an urgent callback
+  (logged for now; a warm transfer to a person comes in phase 2).
+
+`tests/test_booking_flow.py` walks whole calls through the real flow, tool
+handlers, calendar and Gemini service, with the Gemini API replaced by a script so
+it runs without a key: a booking, a window taken by another caller between the
+offer and the hold, a reschedule, a cancellation, and an emergency in the middle
+of a booking. Each test then checks the calendar itself.
+
+**Flows and Gemini's retry layer.** Flows ships inside `pipecat-ai` 1.18 as
+`pipecat.flows` (the standalone `pipecat-ai-flows` package stops at `pipecat-ai`
+1.4). It works with every LLM provider here. The Gemini retry and fallback layer
+covers tool-calling turns as well: a tool call is held back with the text until the
+response is complete, so a failed request is retried on the fallback model before
+any tool runs. A test checks this.
+
+### Booking rules
+
+The `booking` section of `data/business.yaml`, checked when the bot starts:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `time_zone` | (required) | The business's time zone, e.g. `America/Chicago`. Every window and booking is in it. |
+| `windows` | (required) | Per weekday, `from` the first window's start `until` the last window's end, or `closed`. |
+| `window_hours` | `2` | Length of an arrival window. |
+| `technicians_per_window` | `2` | How many visits one window can take. |
+| `horizon_days` | `14` | How far ahead callers can book, today included. |
+| `lead_time_hours` | `2` | No window that starts sooner than this from now. |
+| `hold_minutes` | `5` | How long a picked window is held while the caller confirms. |
+
+Not in phase 1: confirmation texts or emails (the bot logs "a confirmation text
+would be sent here"), assigning technicians, holidays, and a Google Calendar
+backend. The bot talks to the calendar through a small `CalendarStore` interface,
+so another backend can replace SQLite without touching the conversation.
+
 ## Configuration
 
 All settings come from `.env`. See [.env.example](.env.example) for the full list.
@@ -127,6 +337,7 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
+| `BOOKING_DB` | `data/bookings.db` | The booking calendar, a SQLite file. Created on first run, git-ignored. |
 
 **Upgrading from an older `.env`:** the shared `TTS_VOICE` setting is gone. If it is
 still set, the bot refuses to start and names the variable to rename it to (for
@@ -272,6 +483,26 @@ and with Cartesia). A stall on the first attempt adds the 5 s timeout. On
 2026-12-07 a two-part answer stayed one turn, and the bot stopped talking 0.6 s
 after the caller talked over it.
 
+**Tool-calling turns** (booking calls, 2026-12-08, 18:56 to 19:25 UTC, free-tier
+Gemini; scripted text calls with `scripts/booking_call.py` unless noted). A turn
+that moves the call to its next step costs two LLM requests: one that returns the
+tool call, and one for the next step's first words. The tool itself takes 5 to 20
+ms against SQLite (once 99 ms, for a reschedule), so the cost is the second LLM
+request:
+
+| Turn | LLM requests | First words after the caller's turn, when no request took over 4 s |
+|---|---|---|
+| Plain reply (a question, an answer) | 1 | 1.0 to 3.6 s (7 turns) |
+| Tool call that moves to the next step (start booking, hold a window, find a booking) | 2 | 2.0 to 3.1 s (6 turns) |
+| Booking, cancellation saved: the confirmation is fixed speech | 1 | 0.7 to 1.1 s (3 turns) |
+
+That evening was a bad one: `gemini-3.6-flash` returned 429 on nearly every
+request, and `gemini-3.5-flash-lite` stalled past the 5 s timeout on about half.
+Between 55 and 62 percent of turns in each call ended in the apology, and the
+scripted caller repeated its line, as a person would. Bookings, a reschedule and a
+cancellation still completed correctly, including one spoken booking over WebRTC
+(Gemini STT, Cartesia TTS) where the phone number arrived in three separate turns.
+
 The conclusion for now: free tiers are fine for building and testing the bot's
 logic, but not for dependable real-time calls. Cartesia fixes the voice. The LLM is
 the remaining weak point, and it is swappable by config: a paid Gemini key, or
@@ -279,12 +510,16 @@ another provider (see [Providers](#providers-bring-your-own-key)).
 
 ## Roadmap
 
-- **Phase 1: booking.** Book, reschedule and cancel against a SQLite calendar, with
-  slot holds and a single confirming transaction, so two callers can never get the
-  same slot. Conversation structure with Pipecat Flows.
+- **Phase 0: answering questions (done).** Business facts, voice rules, a Gemini
+  retry layer, and a choice of providers.
+- **Phase 1: booking (done).** Book, reschedule and cancel against a SQLite
+  calendar, with holds and capacity checked inside one transaction, so two callers
+  can never get the same place. The conversation runs as a Pipecat Flow. See
+  [Booking](#booking).
 - **Phase 2: real-call behavior.** Prompts on silence and a polite hang-up,
-  recovery after interruptions and noise, and a warm transfer to a human behind
-  uninterruptible "please hold" speech.
+  recovery after interruptions and noise, turn-taking that waits while a caller
+  reads out a phone number, and a warm transfer to a human (emergencies first)
+  behind uninterruptible "please hold" speech.
 - **Phase 3: phone.** A real number through Twilio, with the same `bot.py`.
 - **Phase 4: reliability.** Scripted and simulated-caller evals in CI, call logs
   with per-turn latency, and a demo recording.
@@ -296,6 +531,9 @@ uv run pytest
 uv run ruff check
 uv run ruff format --check
 ```
+
+The tests need no keys. The race tests take about 40 seconds of the run; to skip
+them while iterating, add `--deselect tests/test_calendar_race.py`.
 
 ## Third-party licenses
 
