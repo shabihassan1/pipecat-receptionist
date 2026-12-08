@@ -286,7 +286,7 @@ async def test_a_model_that_invents_contact_details_is_sent_back_to_ask(
             say("And your phone number?"),
         )
         turn = await c.say("Dana Whitfield.")
-        assert "hasn't said that phone number" in result_of(turn.tool_calls[0])["error"]
+        assert "business's own number" in result_of(turn.tool_calls[0])["error"]
         assert turn.node == "booking_contact"
 
         model.next(

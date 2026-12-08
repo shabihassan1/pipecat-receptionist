@@ -557,9 +557,9 @@ class BookingFlow:
         phone = normalize_phone(raw)
         if phone is None:
             return None, f"the phone number '{raw}' doesn't have ten digits; ask for it again"
-        if phone == normalize_phone(self.business.phone) or phone not in spoken_digits(
-            self._caller_said(fm)
-        ):
+        if phone == normalize_phone(self.business.phone):
+            return None, "that is this business's own number, not the caller's; ask for theirs"
+        if phone not in spoken_digits(self._caller_said(fm)):
             return None, (
                 "the caller hasn't said that phone number. Never fill in a detail the caller "
                 "didn't give; ask for their phone number"
@@ -630,11 +630,7 @@ class BookingFlow:
 
         first = asked or today
         open_slots = await self.calendar.open_slots(first, (last - first).days + 1)
-        open_slots = [o for o in open_slots if self._fits(o.slot, part)]
-        if self._is_rescheduling():
-            # Don't offer the window the visit is already in.
-            current = self._selected()["slot_id"]
-            open_slots = [o for o in open_slots if o.slot.key != current]
+        open_slots = [o for o in self._offerable(open_slots) if self._fits(o.slot, part)]
 
         on_day = [o for o in open_slots if asked and o.slot.start.date() == asked]
         options = (on_day or open_slots)[:MAX_OPTIONS]
@@ -645,6 +641,13 @@ class BookingFlow:
         if not options:
             result["note"] = "Nothing is open in the next two weeks. Offer to take a message."
         return result, None
+
+    def _offerable(self, open_slots: list[OpenSlot]) -> list[OpenSlot]:
+        """Leave out the window a visit being moved is already in."""
+        if not self._is_rescheduling():
+            return open_slots
+        current = self._selected()["slot_id"]
+        return [o for o in open_slots if o.slot.key != current]
 
     @staticmethod
     def _fits(slot: Slot, part: str) -> bool:
@@ -665,7 +668,7 @@ class BookingFlow:
         except SlotTaken:
             # Another caller got there first, between the offer and now.
             nearby = await self.calendar.open_slots(slot.start.date(), 7)
-            nearby = [o for o in nearby if o.slot != slot][:MAX_OPTIONS]
+            nearby = [o for o in self._offerable(nearby) if o.slot != slot][:MAX_OPTIONS]
             return {
                 "status": "taken",
                 "message": "That window was just booked by someone else. Apologize briefly "

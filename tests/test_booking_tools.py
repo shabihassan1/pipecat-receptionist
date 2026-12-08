@@ -93,7 +93,7 @@ async def test_a_phone_number_the_caller_never_said_is_refused(flow):
     result, node = await flow.record_contact_details(invented, fm)
 
     assert node is None
-    assert "hasn't said that phone number" in result["error"]
+    assert "business's own number" in result["error"]
     assert "business's own address" in result["error"]
     assert "phone" not in fm.state.get("booking", {})
 
@@ -113,7 +113,7 @@ async def test_the_business_number_is_refused_even_if_the_caller_says_it(flow):
 
     result, _ = await flow.record_contact_details({**CONTACT, "phone": "5550104477"}, fm)
 
-    assert "hasn't said that phone number" in result["error"]
+    assert "business's own number" in result["error"]
 
 
 async def test_missing_contact_details_are_named(flow, fm):
