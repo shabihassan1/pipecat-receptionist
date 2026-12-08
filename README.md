@@ -36,7 +36,9 @@ You need [uv](https://docs.astral.sh/uv/) and a free Gemini API key.
    Riley greets you. Ask about hours, prices, the service area or emergencies.
 
 The default voice runs locally and needs no account. For a more natural-sounding
-call, switch to Cartesia (see [Voices](#voices)).
+call, switch to Cartesia (see [Voices](#voices)). Already pay for OpenAI, Anthropic,
+Deepgram, ElevenLabs or Groq? Choose them in `.env` instead (see
+[Providers](#providers-bring-your-own-key)).
 
 To check the LLM and voice without a microphone, run one text turn headlessly:
 
@@ -50,10 +52,10 @@ uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
 ```mermaid
 flowchart LR
     caller([Caller in browser]) -- WebRTC audio --> tin[Transport in]
-    tin --> stt[Gemini STT<br/>gemini-3.5-transcribe-live]
+    tin --> stt[STT<br/>Gemini, Deepgram or Groq Whisper]
     stt --> ua[User aggregator<br/>Silero VAD + turn detection]
-    ua --> llm[LLM<br/>Gemini with fallback, or Groq]
-    llm --> tts[TTS<br/>Piper, Cartesia or Gemini]
+    ua --> llm[LLM<br/>Gemini with fallback, Groq, OpenAI,<br/>Anthropic or any OpenAI-compatible server]
+    llm --> tts[TTS<br/>Piper, Cartesia, ElevenLabs, OpenAI or Gemini]
     tts --> tout[Transport out]
     tout -- WebRTC audio --> caller
     tout --> aa[Assistant aggregator]
@@ -64,7 +66,7 @@ flowchart LR
 |---|---|
 | `bot.py` | Entry point. Builds the pipeline and runs it under Pipecat's dev runner. |
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
-| `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per swappable part. |
+| `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per part, one builder per provider. |
 | `receptionist/resilience.py` | Gemini LLM that retries on a fallback model, sets a stalling model aside, and never ends in silence. |
 | `receptionist/business.py` | Loads and validates the business facts. |
 | `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy. |
@@ -88,7 +90,8 @@ Some decisions worth calling out:
   streamed text until a sentence is complete (TTS waits for that anyway), retries a
   failed request once on a fallback model, and if that fails too says "Sorry, I'm
   having trouble on my end. Could you say that once more?". It is a workaround in
-  the bot; Pipecat is unchanged.
+  the bot; Pipecat is unchanged. For now this layer covers Gemini only; the other
+  LLM providers run as Pipecat ships them.
 - **A stalling model is set aside, then tried again.** On the free tier,
   `gemini-3.6-flash` sometimes stalls on almost every request for minutes at a
   time, and each stall costs the caller the full 5 s timeout before the fallback
@@ -101,6 +104,7 @@ Some decisions worth calling out:
   caller stops. Pipecat's default wait for it is 0.60 s, so the turn used to end
   early and the late part interrupted the reply. The bot waits up to 1.0 s; ordinary
   turns are not slowed, because Gemini marks each final transcript as finalized.
+  This applies to Gemini STT only. Deepgram and Groq keep Pipecat's measured waits.
 
 ## Configuration
 
@@ -109,28 +113,84 @@ A value set in `.env` takes precedence over the same variable in your shell.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `GOOGLE_API_KEY` | (required) | Speech-to-text, and the LLM when the provider is Gemini. |
-| `LLM_PROVIDER` | `gemini` | `gemini` or `groq`. |
-| `GROQ_API_KEY` | | Required when `LLM_PROVIDER=groq`. |
-| `TTS_PROVIDER` | `piper` | `piper` (local, no quota), `cartesia` or `gemini`. |
-| `CARTESIA_API_KEY` | | Required when `TTS_PROVIDER=cartesia`. |
-| `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | |
-| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Tried once when the main model fails. Empty retries the main model. |
-| `LLM_TIMEOUT_SECS` | `5` | Wait for the LLM's first words before trying the fallback. |
-| `LLM_COOLDOWN_SECS` | `60` | After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
-| `GROQ_LLM_MODEL` | `openai/gpt-oss-120b` | |
-| `TTS_VOICE` | `en_US-kristin-medium` / `Kore` | Default depends on the TTS provider. Required for Cartesia (a voice id). |
+| `STT_PROVIDER` | `gemini` | `gemini`, `deepgram` or `groq`. |
+| `LLM_PROVIDER` | `gemini` | `gemini`, `groq`, `openai`, `anthropic` or `openai-compatible`. |
+| `TTS_PROVIDER` | `piper` | `piper` (local, no quota), `cartesia`, `elevenlabs`, `openai` or `gemini`. |
+| `GOOGLE_API_KEY` | | Required when any part uses `gemini`, as the defaults do. |
+| `GROQ_API_KEY`, `DEEPGRAM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CARTESIA_API_KEY`, `ELEVENLABS_API_KEY` | | Required only for the providers you select. |
+| `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_MODEL` | | Required when `LLM_PROVIDER=openai-compatible`. |
+| `OPENAI_COMPATIBLE_API_KEY` | | Optional. Leave it empty for a local server that doesn't check keys. |
+| `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | Each provider has a model setting; see [.env.example](.env.example). |
+| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini only. Tried once when the main model fails. Empty retries the main model. |
+| `LLM_TIMEOUT_SECS` | `5` | Gemini only. Wait for the LLM's first words before trying the fallback. |
+| `LLM_COOLDOWN_SECS` | `60` | Gemini only. After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
+| `TTS_VOICE` | depends on the provider | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini). Required for Cartesia and ElevenLabs (a voice id). Change it when you switch TTS providers. |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
 
-**Switching the LLM** takes no code changes:
+### Providers (bring your own key)
+
+Each part of the pipeline is chosen in `.env`, with no code changes. Only the
+providers you select need a key, and the bot refuses to start with a message that
+names every missing key and the setting that needs it. For example:
 
 ```
-LLM_PROVIDER=groq
-GROQ_API_KEY=your-groq-key
+STT_PROVIDER=deepgram
+DEEPGRAM_API_KEY=your-deepgram-key
+LLM_PROVIDER=openai
+OPENAI_API_KEY=your-openai-key
+TTS_PROVIDER=elevenlabs
+ELEVENLABS_API_KEY=your-elevenlabs-key
+TTS_VOICE=your-elevenlabs-voice-id
 ```
 
-Adding a provider means adding one builder function to the table in
+"Verified live" means the provider was run against its real API in this repo:
+in calls through the browser, or in the headless smoke test. "Not yet" means it
+is supported (the bot builds Pipecat's service for it, and unit tests cover
+selection, defaults and missing keys) but nobody has run it here yet.
+
+| Part | Provider | Key | Default model or voice | Verified live |
+|---|---|---|---|---|
+| STT | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.5-transcribe-live` | Yes, in calls (2026-12-07, 2026-12-08) |
+| STT | `deepgram` | `DEEPGRAM_API_KEY` | `nova-3-general` | Not yet |
+| STT | `groq` | `GROQ_API_KEY` | `whisper-large-v3-turbo` | Not yet |
+| LLM | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.6-flash`, fallback `gemini-3.5-flash-lite` | Yes, in calls and smoke tests |
+| LLM | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Not yet |
+| LLM | `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Not yet |
+| LLM | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` | Not yet |
+| LLM | `openai-compatible` | `OPENAI_COMPATIBLE_API_KEY` (optional) | none: set the server and model | Smoke test against Gemini's OpenAI-compatible endpoint (2026-12-08). Not yet against OpenRouter, Together, Fireworks, Ollama or vLLM. |
+| TTS | `piper` (default) | none | `en_US-kristin-medium` | Yes, in calls |
+| TTS | `cartesia` | `CARTESIA_API_KEY` | none: set `TTS_VOICE` | Yes, in calls |
+| TTS | `elevenlabs` | `ELEVENLABS_API_KEY` | `eleven_flash_v2_5`; set `TTS_VOICE` | Not yet |
+| TTS | `openai` | `OPENAI_API_KEY` | `gpt-realtime-2.1-mini`, voice `marin` | Not yet |
+| TTS | `gemini` | `GOOGLE_API_KEY` | `gemini-3.8-flash-lite-tts`, voice `Kore` | Yes, in smoke tests |
+
+**If you run one marked "Not yet", please
+[open an issue](https://github.com/shabihassan1/pipecat-receptionist/issues) or a pull
+request** with the provider, the model, the latency the bot logs, and anything that
+broke. The table gets updated from those reports.
+
+Things to know:
+
+- **The retry, fallback and cooldown layer is Gemini-only for now.** With the other
+  LLMs, a failed or stalled request is handled as Pipecat handles it: there is no
+  second attempt and no spoken apology, so the caller can hear silence for that turn.
+- **`openai-compatible` covers any server with an OpenAI-style chat API**: OpenRouter
+  (`https://openrouter.ai/api/v1`), Together, Fireworks, or a local Ollama
+  (`http://localhost:11434/v1`) or vLLM server. Set `OPENAI_COMPATIBLE_BASE_URL` and
+  `OPENAI_COMPATIBLE_MODEL` (the model name as that server knows it). The key is
+  optional; without one the bot sends a placeholder, never your `OPENAI_API_KEY`.
+- **Groq STT is not streaming.** Whisper gets each utterance once the caller stops
+  talking, so the transcript arrives later than with Gemini or Deepgram. Pipecat's
+  measured 99th-percentile wait is 1.54 s for Groq and 0.35 s for Deepgram.
+- **OpenAI TTS uses the Realtime API** (`OpenAIRealtimeTTSService`). Pipecat 1.18
+  deprecates its Speech API service, because OpenAI shuts down those models
+  (`tts-1`, `gpt-4o-mini-tts`) on 2027-01-06.
+- **The defaults for the new providers are Pipecat's own**, and a unit test fails if
+  Pipecat changes them. Pick a faster or cheaper model with the provider's model
+  setting (see [.env.example](.env.example)).
+
+Adding a provider means adding one builder function to a table in
 `receptionist/services.py`.
 
 ### Voices
@@ -211,7 +271,7 @@ after the caller talked over it.
 The conclusion for now: free tiers are fine for building and testing the bot's
 logic, but not for dependable real-time calls. Cartesia fixes the voice. The LLM is
 the remaining weak point, and it is swappable by config: a paid Gemini key, or
-Groq (wired up, not yet measured here).
+another provider (see [Providers](#providers-bring-your-own-key)).
 
 ## Roadmap
 
@@ -251,8 +311,9 @@ models and services that have their own terms:
   under a research license.
 - **Pipecat** (`pipecat-ai`) is licensed under BSD-2-Clause. The other Python
   dependencies, pinned in `uv.lock`, carry their own licenses.
-- **Hosted services** (Gemini, Cartesia, Groq) are used through your own API keys
-  and are subject to their providers' terms.
+- **Hosted services** (Gemini, Groq, Deepgram, OpenAI, Anthropic, Cartesia,
+  ElevenLabs, and any server you point `openai-compatible` at) are used through
+  your own API keys and are subject to their providers' terms.
 
 ## License
 
