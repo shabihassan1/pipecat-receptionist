@@ -1,0 +1,72 @@
+"""Calendar data in words a caller can follow, and caller words back into data."""
+
+from datetime import date
+
+import pytest
+from support import local
+
+from receptionist.booking.speech import (
+    normalize_phone,
+    say_day,
+    say_phone,
+    say_window,
+    spell_code,
+)
+from receptionist.calendar import Slot
+
+TODAY = date(2026, 12, 8)  # a Tuesday
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "spoken"),
+    [
+        (8, 10, "between 8 and 10 in the morning"),
+        (10, 12, "between 10 and noon"),
+        (12, 14, "between noon and 2"),
+        (14, 16, "between 2 and 4 in the afternoon"),
+    ],
+)
+def test_windows_are_said_the_way_people_say_them(start, end, spoken):
+    slot = Slot(local(9, start), local(9, end))
+
+    assert say_window(slot, TODAY) == f"tomorrow, Wednesday the 9th, {spoken}"
+
+
+@pytest.mark.parametrize(
+    ("day", "spoken"),
+    [
+        (date(2026, 12, 8), "today"),
+        (date(2026, 12, 9), "tomorrow, Wednesday the 9th"),
+        (date(2026, 12, 11), "Friday the 11th"),
+        (date(2026, 12, 21), "Monday the 21st"),
+        (date(2026, 12, 22), "Tuesday the 22nd"),
+        (date(2026, 12, 23), "Wednesday the 23rd"),
+        (date(2027, 1, 13), "Wednesday the 13th"),
+    ],
+)
+def test_days_are_said_relative_to_today(day, spoken):
+    assert say_day(day, TODAY) == spoken
+
+
+@pytest.mark.parametrize(
+    ("text", "digits"),
+    [
+        ("5550142233", "5550142233"),
+        ("(555) 014-2233", "5550142233"),
+        ("1-555-014-2233", "5550142233"),
+        ("my number is five five five oh one four two two three three", "5550142233"),
+        ("555 0142", None),
+        ("2 555 014 2233", None),
+        ("", None),
+    ],
+)
+def test_phone_numbers_need_ten_digits(text, digits):
+    assert normalize_phone(text) == digits
+
+
+def test_phone_numbers_are_read_back_in_groups():
+    assert say_phone("5550142233") == "5 5 5, 0 1 4, 2 2 3 3"
+
+
+def test_codes_are_spelled_phonetically():
+    assert spell_code("K7PA") == "K as in kilo, 7, P as in papa, A as in alpha"
