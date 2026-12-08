@@ -35,6 +35,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.workers.runner import WorkerRunner
 
@@ -168,7 +169,9 @@ class SilentTTSService(TTSService):
     """
 
     def __init__(self) -> None:
-        super().__init__(sample_rate=16000)
+        super().__init__(
+            sample_rate=16000, settings=TTSSettings(model=None, voice=None, language=None)
+        )
 
     def can_generate_metrics(self) -> bool:
         return False

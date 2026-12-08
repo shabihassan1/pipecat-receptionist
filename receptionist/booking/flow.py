@@ -42,6 +42,7 @@ from receptionist.booking.speech import (
     say_phone,
     say_window,
     spell_code,
+    spoken_digits,
 )
 from receptionist.business import Business
 from receptionist.calendar import (
@@ -87,6 +88,10 @@ def _function(
         required=required or [],
         handler=handler,
     )
+
+
+def _letters_and_digits(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
 def _text(args: FlowArgs, key: str, limit: int = 200) -> str:
@@ -327,9 +332,10 @@ class BookingFlow:
             "read_back",
             "Read the booking back in one or two sentences and ask if it is all correct: "
             f"{booking['name']}, phone {booking['phone_spoken']}, at {booking['address']}, "
-            f"for {booking.get('issue', 'the visit')}, {hold['window']}. If the caller says "
-            "yes, call confirm_booking. If a detail is wrong, call correct_details with the "
-            "corrected detail. If they want another time, call choose_different_time.",
+            f"for {booking.get('issue', 'the visit')}, {hold['window']}. Only when the caller "
+            "clearly says it is all correct, call confirm_booking; if the answer is anything "
+            "else, ask again. If a detail is wrong, call correct_details with the corrected "
+            "detail. If they want another time, call choose_different_time.",
             [
                 _function(
                     "confirm_booking",
@@ -526,8 +532,47 @@ class BookingFlow:
         self._booking()["issue"] = issue
         return {"status": "recorded"}, self.contact_node()
 
-    def _validated_details(self, args: FlowArgs, *, partial: bool) -> tuple[dict, list[str]]:
-        """Clean up the details the model passed. Returns them and any problems."""
+    def _caller_said(self, fm: FlowManager) -> str:
+        """Everything the caller has said in this call, as one string."""
+        said = []
+        for message in fm.get_current_context():
+            if isinstance(message, dict) and message.get("role") == "user":
+                content = message.get("content")
+                if isinstance(content, list):  # content parts
+                    content = " ".join(str(p.get("text", "")) for p in content)
+                said.append(str(content))
+        return " ".join(said)
+
+    def _phone(self, raw: str, fm: FlowManager) -> tuple[str | None, str | None]:
+        """A phone number the model passed, checked against what the caller said.
+
+        Returns the ten digits, or a problem to tell the model. The digits must
+        appear, in order, in what the caller said: callers pause mid-number, so
+        a number often arrives over several turns, and those are joined first.
+        This catches a model that fills in a number the caller never gave. In a
+        live test, a model given only a name filled in the business's own
+        phone number and address from its prompt.
+        """
+        phone = normalize_phone(raw)
+        if phone is None:
+            return None, f"the phone number '{raw}' doesn't have ten digits; ask for it again"
+        if phone == normalize_phone(self.business.phone) or phone not in spoken_digits(
+            self._caller_said(fm)
+        ):
+            return None, (
+                "the caller hasn't said that phone number. Never fill in a detail the caller "
+                "didn't give; ask for their phone number"
+            )
+        return phone, None
+
+    def _is_business_address(self, address: str) -> bool:
+        street = self.business.address.split(",")[0]
+        return _letters_and_digits(street) in _letters_and_digits(address)
+
+    def _validated_details(
+        self, args: FlowArgs, fm: FlowManager, *, partial: bool
+    ) -> tuple[dict, list[str]]:
+        """Clean up and check the details the model passed. Returns them and any problems."""
         details: dict[str, str] = {}
         problems: list[str] = []
         for key in ("name", "address", "issue"):
@@ -535,13 +580,16 @@ class BookingFlow:
                 details[key] = value
             elif not partial and key != "issue":
                 problems.append(f"{key} is missing")
-        raw_phone = _text(args, "phone")
-        if raw_phone:
-            phone = normalize_phone(raw_phone)
+        if self._is_business_address(details.get("address", "")):
+            del details["address"]
+            problems.append(
+                "that is this business's own address, not the caller's; ask for the address of "
+                "the visit"
+            )
+        if raw_phone := _text(args, "phone"):
+            phone, problem = self._phone(raw_phone, fm)
             if phone is None:
-                problems.append(
-                    f"the phone number '{raw_phone}' doesn't have ten digits; ask for it again"
-                )
+                problems.append(problem or "")
             else:
                 details["phone"] = phone
                 details["phone_spoken"] = say_phone(phone)
@@ -551,7 +599,7 @@ class BookingFlow:
 
     async def record_contact_details(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        details, problems = self._validated_details(args, partial=False)
+        details, problems = self._validated_details(args, fm, partial=False)
         if problems:
             return {"error": "; ".join(problems)}, None
         self._booking().update(details)
@@ -639,7 +687,7 @@ class BookingFlow:
 
     async def correct_details(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        details, problems = self._validated_details(args, partial=True)
+        details, problems = self._validated_details(args, fm, partial=True)
         if problems:
             return {"error": "; ".join(problems)}, None
         if not details:
@@ -706,10 +754,9 @@ class BookingFlow:
 
     async def find_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        raw = _text(args, "phone")
-        phone = normalize_phone(raw)
+        phone, problem = self._phone(_text(args, "phone"), fm)
         if phone is None:
-            return {"error": f"'{raw}' doesn't have ten digits; ask for the number again."}, None
+            return {"error": problem}, None
         appointments = await self.calendar.find(phone)
         if not appointments:
             return {"found": 0, "searched": say_phone(phone)}, None
@@ -810,8 +857,8 @@ class BookingFlow:
 
     # --- Handlers: messages and emergencies ---------------------------------------
 
-    async def _record_callback(self, args: FlowArgs, urgent: bool):
-        details, problems = self._validated_details(args, partial=True)
+    async def _record_callback(self, args: FlowArgs, fm: FlowManager, urgent: bool):
+        details, problems = self._validated_details(args, fm, partial=True)
         name = details.get("name")
         if not name or "phone" not in details:
             problems.append("a name and a ten-digit phone number are needed")
@@ -836,8 +883,8 @@ class BookingFlow:
 
     async def record_callback(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        return await self._record_callback(args, urgent=False)
+        return await self._record_callback(args, fm, urgent=False)
 
     async def record_callback_urgent(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        return await self._record_callback(args, urgent=True)
+        return await self._record_callback(args, fm, urgent=True)

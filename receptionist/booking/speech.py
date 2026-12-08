@@ -59,6 +59,12 @@ def say_window(slot: Slot, today: date) -> str:
     return f"{say_day(start.date(), today)}, between {_hour(start)} and {_hour(end)}{part}"
 
 
+def spoken_digits(text: str) -> str:
+    """Every digit in a piece of speech, in order: "five five 5, oh one" is "55501"."""
+    words = re.findall(r"[a-z]+|\d", text.lower())
+    return "".join(_DIGIT_WORDS.get(w, w) for w in words if w.isdigit() or w in _DIGIT_WORDS)
+
+
 def normalize_phone(text: str) -> str | None:
     """A US phone number's ten digits, or None if it doesn't have ten.
 
@@ -66,8 +72,7 @@ def normalize_phone(text: str) -> str | None:
     "555 014 2233", "+1 555 014 2233", "five five five ...". A leading
     country code 1 is dropped.
     """
-    words = re.findall(r"[a-z]+|\d", text.lower())
-    digits = "".join(_DIGIT_WORDS.get(w, w) for w in words if w.isdigit() or w in _DIGIT_WORDS)
+    digits = spoken_digits(text)
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     return digits if len(digits) == 10 else None

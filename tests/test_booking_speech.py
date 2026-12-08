@@ -11,6 +11,7 @@ from receptionist.booking.speech import (
     say_phone,
     say_window,
     spell_code,
+    spoken_digits,
 )
 from receptionist.calendar import Slot
 
@@ -70,3 +71,8 @@ def test_phone_numbers_are_read_back_in_groups():
 
 def test_codes_are_spelled_phonetically():
     assert spell_code("K7PA") == "K as in kilo, 7, P as in papa, A as in alpha"
+
+
+def test_digits_are_picked_out_of_speech_in_order():
+    assert spoken_digits("It's five five 5, oh one... 4!") == "555014"
+    assert spoken_digits("Dana Whitfield.") == ""

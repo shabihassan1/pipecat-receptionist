@@ -24,10 +24,25 @@ def flow(store) -> BookingFlow:
     return BookingFlow(load_business(DEFAULT_BUSINESS_FILE), AsyncCalendar(store), "call-1")
 
 
+class FakeFlowManager(SimpleNamespace):
+    """Just enough of a FlowManager: its state, and the context the caller's words are in."""
+
+    def __init__(self) -> None:
+        super().__init__(state={}, said=[])
+
+    def hears(self, *lines: str) -> None:
+        self.said.extend(lines)
+
+    def get_current_context(self) -> list[dict]:
+        return [{"role": "user", "content": line} for line in self.said]
+
+
 @pytest.fixture
-def fm():
-    """Just enough of a FlowManager: the handlers only use its state."""
-    return SimpleNamespace(state={})
+def fm() -> FakeFlowManager:
+    fm = FakeFlowManager()
+    # Most tests are about other things: the caller has said their number.
+    fm.hears("My number is 555 014 2233.")
+    return fm
 
 
 def node_name(node) -> str | None:
@@ -61,10 +76,44 @@ async def test_a_phone_number_without_ten_digits_is_refused(flow, fm, phone):
     ],
 )
 async def test_phone_numbers_are_normalized_and_read_back_digit_by_digit(flow, fm, spoken, digits):
+    fm.hears(spoken)
     result, _ = await flow.record_contact_details({**CONTACT, "phone": spoken}, fm)
 
     assert fm.state["booking"]["phone"] == digits
     assert result["phone_digits"] == "5 5 5, 0 1 4, 2 2 3 3"
+
+
+async def test_a_phone_number_the_caller_never_said_is_refused(flow):
+    # Seen live: given only a name, the model filled in the business's own
+    # number and address from its prompt.
+    fm = FakeFlowManager()
+    fm.hears("Dana Whitfield.")
+    invented = {"name": "Dana Whitfield", "phone": "555-010-4477", "address": "2140 Larch Street"}
+
+    result, node = await flow.record_contact_details(invented, fm)
+
+    assert node is None
+    assert "hasn't said that phone number" in result["error"]
+    assert "business's own address" in result["error"]
+    assert "phone" not in fm.state.get("booking", {})
+
+
+async def test_a_number_said_over_several_turns_counts_as_said(flow):
+    fm = FakeFlowManager()
+    fm.hears("It's five five five,", "zero one four,", "two two three three.")
+
+    _, node = await flow.record_contact_details(CONTACT, fm)
+
+    assert node_name(node) == "offer_slots"
+
+
+async def test_the_business_number_is_refused_even_if_the_caller_says_it(flow):
+    fm = FakeFlowManager()
+    fm.hears("Is this 555 010 4477?")
+
+    result, _ = await flow.record_contact_details({**CONTACT, "phone": "5550104477"}, fm)
+
+    assert "hasn't said that phone number" in result["error"]
 
 
 async def test_missing_contact_details_are_named(flow, fm):
@@ -268,6 +317,7 @@ async def test_with_one_booking_found_a_garbled_code_still_means_that_one(flow, 
 
 
 async def test_finding_nothing_reads_the_searched_number_back(flow, fm):
+    fm.hears("It's 555 010 9999.")
     result, node = await flow.find_booking({"phone": "555 010 9999"}, fm)
 
     assert result == {"found": 0, "searched": "5 5 5, 0 1 0, 9 9 9 9"}
@@ -283,6 +333,13 @@ async def test_rescheduling_never_offers_the_current_window(flow, fm, store):
     result, _ = await flow.check_availability({"date": "2026-12-09"}, fm)
 
     assert "2026-12-09T08:00" not in [o["slot_id"] for o in result["options"]]
+
+
+async def test_find_booking_only_searches_a_number_the_caller_said(flow, fm):
+    result, node = await flow.find_booking({"phone": "555 019 9999"}, fm)
+
+    assert "hasn't said" in result["error"]
+    assert node is None
 
 
 async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):

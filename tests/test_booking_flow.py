@@ -265,3 +265,34 @@ async def test_a_failed_tool_calling_request_is_retried_on_the_fallback(
     assert turn.node == "booking_contact"
     assert [t.name for t in turn.tool_calls] == ["start_booking"]
     assert [r.model for r in model.requests[:2]] == ["main-model", "fallback-model"]
+
+
+async def test_a_model_that_invents_contact_details_is_sent_back_to_ask(
+    business, calendar, store, model
+):
+    # Replays a live run: given only a name, the model filled in the business's
+    # own phone number and address and tried to move on.
+    async with text_call(business, calendar) as c:
+        model.next(call("start_booking", issue="leaking faucet"), say("Your name?"))
+        await c.say("My faucet is leaking.")
+
+        model.next(
+            call(
+                "record_contact_details",
+                name="Dana Whitfield",
+                phone="555-010-4477",
+                address="2140 Larch Street, Unit 3, Brookfield",
+            ),
+            say("And your phone number?"),
+        )
+        turn = await c.say("Dana Whitfield.")
+        assert "hasn't said that phone number" in result_of(turn.tool_calls[0])["error"]
+        assert turn.node == "booking_contact"
+
+        model.next(
+            call("record_contact_details", name="Dana Whitfield", phone=PHONE, address="12 Alder"),
+            say("What day suits you?"),
+        )
+        turn = await c.say("555 014 2233, and it's 12 Alder Way.")
+        assert turn.node == "offer_slots"
+        assert c.state["booking"]["phone"] == "5550142233"
