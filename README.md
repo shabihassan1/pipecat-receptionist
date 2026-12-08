@@ -105,6 +105,7 @@ Some decisions worth calling out:
 ## Configuration
 
 All settings come from `.env`. See [.env.example](.env.example) for the full list.
+A value set in `.env` takes precedence over the same variable in your shell.
 
 | Variable | Default | Notes |
 |---|---|---|
