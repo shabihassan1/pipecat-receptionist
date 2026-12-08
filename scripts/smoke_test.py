@@ -3,6 +3,7 @@
     uv run scripts/smoke_test.py                  # provider from LLM_PROVIDER
     uv run scripts/smoke_test.py --provider groq  # needs GROQ_API_KEY
     uv run scripts/smoke_test.py --tts piper      # local TTS, no quota
+    uv run scripts/smoke_test.py --provider openai --tts openai  # needs OPENAI_API_KEY
     uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
 
 Prints the reply, whether TTS produced audio, and each service's time to first
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import dataclasses
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -48,7 +49,13 @@ from pipecat.services.llm_service import LLMService
 from pipecat.workers.runner import WorkerRunner
 
 from receptionist.business import load_business
-from receptionist.config import Settings, load_settings
+from receptionist.config import (
+    SUPPORTED_LLM_PROVIDERS,
+    SUPPORTED_TTS_PROVIDERS,
+    ConfigError,
+    Settings,
+    load_settings,
+)
 from receptionist.metrics import TTFBLogger
 from receptionist.prompts import build_system_prompt
 from receptionist.services import build_llm, build_tts
@@ -141,12 +148,17 @@ class TurnObserver(BaseObserver):
 
 
 def resolve_settings(provider: str | None, tts: str | None) -> Settings:
-    settings = load_settings()
+    """Settings from the environment, with the command line's providers in place of its own.
+
+    Goes through ``load_settings`` so a missing key for the chosen provider is
+    reported the same way the bot reports it.
+    """
+    env = dict(os.environ)
     if provider:
-        settings = dataclasses.replace(settings, llm_provider=provider)
+        env["LLM_PROVIDER"] = provider
     if tts:
-        settings = dataclasses.replace(settings, tts_provider=tts)
-    return settings
+        env["TTS_PROVIDER"] = tts
+    return load_settings(env)
 
 
 async def run_turn(question: str, settings: Settings) -> TurnResult:
@@ -221,8 +233,8 @@ def report(result: TurnResult, settings: Settings) -> None:
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--provider", choices=["gemini", "groq"], default=None)
-    parser.add_argument("--tts", choices=["gemini", "piper", "cartesia"], default=None)
+    parser.add_argument("--provider", choices=SUPPORTED_LLM_PROVIDERS, default=None)
+    parser.add_argument("--tts", choices=SUPPORTED_TTS_PROVIDERS, default=None)
     parser.add_argument("--question", default="What are your hours?")
     parser.add_argument("--attempts", type=int, default=4)
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
@@ -232,7 +244,11 @@ async def main() -> int:
     logger.remove()
     logger.add(sys.stderr, level="DEBUG" if args.verbose else "INFO")
 
-    settings = resolve_settings(args.provider, args.tts)
+    try:
+        settings = resolve_settings(args.provider, args.tts)
+    except ConfigError as e:
+        print(f"Configuration error: {e}")
+        return 2
     print(f"Question: {args.question!r}")
 
     backoff = 2.0
