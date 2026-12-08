@@ -114,6 +114,22 @@ def test_numbers_from_env():
     assert settings.llm_timeout_secs == 4.0
 
 
+def test_llm_cooldown_defaults_to_a_minute_and_can_be_turned_off():
+    default = load_settings({"GOOGLE_API_KEY": "g"})
+    changed = load_settings({"GOOGLE_API_KEY": "g", "LLM_COOLDOWN_SECS": "30"})
+    off = load_settings({"GOOGLE_API_KEY": "g", "LLM_COOLDOWN_SECS": "0"})
+
+    assert default.llm_cooldown_secs == 60.0
+    assert changed.llm_cooldown_secs == 30.0
+    assert off.llm_cooldown_secs == 0.0
+
+
+@pytest.mark.parametrize("value", ["soon", "-5"])
+def test_bad_llm_cooldown_is_an_error(value):
+    with pytest.raises(ConfigError, match="LLM_COOLDOWN_SECS"):
+        load_settings({"GOOGLE_API_KEY": "g", "LLM_COOLDOWN_SECS": value})
+
+
 @pytest.mark.parametrize("value", ["fast", "0", "-1"])
 def test_bad_numbers_are_errors(value):
     with pytest.raises(ConfigError, match="PIPER_LENGTH_SCALE"):

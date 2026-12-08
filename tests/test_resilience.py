@@ -12,7 +12,10 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.google.llm import GoogleLLMService
 
 from receptionist.resilience import (
+    COOLDOWN_SECS,
     FALLBACK_APOLOGY,
+    MAX_COOLDOWN_SECS,
+    QUOTA_COOLDOWN_SECS,
     ResilientGoogleLLMService,
     _spoken_text,
     _text_chunk,
@@ -61,13 +64,46 @@ class ScriptedAPI:
         return self
 
 
-def make_llm(fallback=FALLBACK) -> ResilientGoogleLLMService:
-    return ResilientGoogleLLMService(
+class ModelAPI:
+    """Stands in for the API with one fixed behavior per model, for any number of requests."""
+
+    def __init__(self, **scripts_by_model):
+        self.scripts = {name.replace("_", "-"): script for name, script in scripts_by_model.items()}
+        self.models: list[str] = []
+
+    def install(self, monkeypatch):
+        api = self
+
+        async def fake_stream_response(service, context):
+            model = str(service._settings.model)
+            api.models.append(model)
+            for item in api.scripts[model]:
+                if isinstance(item, BaseException):
+                    raise item
+                yield _text_chunk(item)
+
+        monkeypatch.setattr(GoogleLLMService, "_stream_response", fake_stream_response)
+        return self
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def make_llm(fallback=FALLBACK, **kwargs) -> ResilientGoogleLLMService:
+    llm = ResilientGoogleLLMService(
         api_key="test-key",
         fallback_model=fallback,
         stream_idle_timeout_secs=5.0,
         settings=ResilientGoogleLLMService.Settings(model=MAIN, system_instruction="test"),
+        **kwargs,
     )
+    llm._clock = FakeClock()
+    return llm
 
 
 async def collect(llm: ResilientGoogleLLMService) -> tuple[str, list[str]]:
@@ -233,3 +269,141 @@ def test_the_pipeline_sees_only_the_recovered_reply(monkeypatch):
     spoken = "".join(f.text for f in pushed if isinstance(f, LLMTextFrame))
     assert spoken == "We open at seven."
     assert not any(isinstance(f, ErrorFrame) for f in pushed)
+
+
+# Cooldown: after the main model fails, ask the fallback first for a while.
+
+
+def test_a_timeout_sends_the_next_requests_to_the_fallback_first(monkeypatch):
+    api = ScriptedAPI([TimeoutError()], ["First."], ["Second."], ["Third."]).install(monkeypatch)
+    llm = make_llm()
+
+    for _ in range(3):
+        run(collect(llm))
+
+    # One stall on the main model, then straight to the fallback.
+    assert api.models == [MAIN, FALLBACK, FALLBACK, FALLBACK]
+
+
+def test_a_server_error_sends_the_next_request_to_the_fallback_first(monkeypatch):
+    api = ScriptedAPI([server_error()], ["First."], ["Second."]).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))
+    run(collect(llm))
+
+    assert api.models == [MAIN, FALLBACK, FALLBACK]
+
+
+def test_the_main_model_is_asked_first_again_after_the_cooldown(monkeypatch):
+    api = ScriptedAPI([TimeoutError()], ["First."], ["Second."], ["Third."]).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))
+    llm._clock.now += COOLDOWN_SECS - 1
+    run(collect(llm))
+    llm._clock.now += 2
+    text, _ = run(collect(llm))
+
+    assert api.models == [MAIN, FALLBACK, FALLBACK, MAIN]
+    assert text == "Third."
+    assert llm.last_reply_model == MAIN
+
+
+def test_one_good_answer_from_the_main_model_clears_its_record(monkeypatch):
+    api = ScriptedAPI(
+        [TimeoutError()], ["First."], ["Second."], [TimeoutError()], ["Third."]
+    ).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))  # main stalls, fallback answers
+    llm._clock.now += COOLDOWN_SECS + 1
+    run(collect(llm))  # main answers: back to normal
+    run(collect(llm))  # main stalls again: a first failure, not a second
+
+    assert api.models == [MAIN, FALLBACK, MAIN, MAIN, FALLBACK]
+    assert llm._main_model_resting_until == llm._clock.now + COOLDOWN_SECS
+
+
+def test_the_cooldown_doubles_while_the_main_model_keeps_failing(monkeypatch):
+    ModelAPI(main_model=[TimeoutError()], fallback_model=["Fine."]).install(monkeypatch)
+    llm = make_llm()
+    rests = []
+
+    for _ in range(5):
+        run(collect(llm))  # the main model is asked first and stalls
+        rests.append(llm._main_model_resting_until - llm._clock.now)
+        llm._clock.now = llm._main_model_resting_until + 1
+
+    assert rests == [60.0, 120.0, 240.0, MAX_COOLDOWN_SECS, MAX_COOLDOWN_SECS]
+
+
+def test_a_main_model_that_stalls_every_time_costs_one_stall_not_one_per_turn(monkeypatch):
+    """The live call on 2026-12-08: gemini-3.6-flash stalled on nearly every turn."""
+    api = ModelAPI(main_model=[TimeoutError()], fallback_model=["Fine."]).install(monkeypatch)
+    llm = make_llm()
+
+    for _ in range(6):  # six turns, ten seconds apart
+        text, _ = run(collect(llm))
+        assert text == "Fine."
+        llm._clock.now += 10
+
+    assert api.models.count(MAIN) == 1
+    assert api.models == [MAIN] + [FALLBACK] * 6
+
+
+def test_when_the_fallback_fails_during_the_cooldown_the_main_model_still_answers(monkeypatch):
+    api = ScriptedAPI([TimeoutError()], ["First."], [server_error()], ["Second."]).install(
+        monkeypatch
+    )
+    llm = make_llm()
+
+    run(collect(llm))
+    text, _ = run(collect(llm))
+
+    assert api.models == [MAIN, FALLBACK, FALLBACK, MAIN]
+    assert text == "Second."
+    # The main model answered, so it goes back to being asked first.
+    assert llm.attempt_models() == [MAIN, FALLBACK]
+
+
+def test_a_quota_error_rests_the_main_model_for_longer(monkeypatch):
+    ScriptedAPI([quota_error()], ["First."]).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))
+
+    assert llm._main_model_resting_until - llm._clock.now == QUOTA_COOLDOWN_SECS
+    assert QUOTA_COOLDOWN_SECS > COOLDOWN_SECS
+
+
+def test_a_fallback_failure_does_not_rest_the_main_model(monkeypatch):
+    # Only the main model's failure counts; the fallback failing says nothing about it.
+    api = ScriptedAPI([server_error()], [server_error()], ["Hello."]).install(monkeypatch)
+    llm = make_llm()
+
+    run(collect(llm))  # main fails, fallback fails: the apology
+    run(collect(llm))  # cooldown: fallback first
+
+    assert api.models == [MAIN, FALLBACK, FALLBACK]
+    assert llm._main_model_failures == 1
+
+
+def test_a_zero_cooldown_always_asks_the_main_model_first(monkeypatch):
+    api = ScriptedAPI([TimeoutError()], ["First."], ["Second."]).install(monkeypatch)
+    llm = make_llm(cooldown_secs=0)
+
+    run(collect(llm))
+    run(collect(llm))
+
+    assert api.models == [MAIN, FALLBACK, MAIN]
+
+
+def test_without_a_fallback_there_is_no_cooldown(monkeypatch):
+    api = ScriptedAPI([TimeoutError()], ["First."], ["Second."]).install(monkeypatch)
+    llm = make_llm(fallback=None)
+
+    run(collect(llm))
+    run(collect(llm))
+
+    assert api.models == [MAIN, MAIN, MAIN]

@@ -36,6 +36,7 @@ def test_gemini_llm_recovers_through_the_fallback_model(settings):
     assert isinstance(llm, ResilientGoogleLLMService)
     assert llm.attempt_models() == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert llm._stream_idle_timeout_secs == settings.llm_timeout_secs
+    assert llm._cooldown_secs == settings.llm_cooldown_secs
 
 
 def test_without_a_fallback_the_main_model_is_retried(settings):

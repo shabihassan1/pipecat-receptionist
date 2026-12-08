@@ -43,6 +43,10 @@ class Settings:
     # Seconds to wait for the LLM's first chunk (and between chunks) before
     # giving up on that attempt.
     llm_timeout_secs: float = 5.0
+    # After the main Gemini model times out or returns a server error, how long
+    # to ask the fallback first. Doubles while the main model keeps failing, up
+    # to five minutes. 0 always asks the main model first.
+    llm_cooldown_secs: float = 60.0
     groq_llm_model: str = "openai/gpt-oss-120b"
     stt_model: str = "gemini-3.5-transcribe-live"
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
@@ -78,16 +82,17 @@ def _choice(value: str | None, default: str, allowed: tuple[str, ...], name: str
     return choice
 
 
-def _positive_float(value: str | None, name: str) -> float | None:
-    """Parse an optional positive number; ``None`` when the variable is unset."""
+def _number(value: str | None, name: str, *, allow_zero: bool = False) -> float | None:
+    """Parse an optional positive number (or zero, if allowed); ``None`` when unset."""
     if value is None:
         return None
     try:
         number = float(value)
     except ValueError:
         raise ConfigError(f"{name}={value!r} is not a number.") from None
-    if number <= 0:
-        raise ConfigError(f"{name} must be greater than zero, not {value!r}.")
+    if number < 0 or (number == 0 and not allow_zero):
+        limit = "zero or more" if allow_zero else "greater than zero"
+        raise ConfigError(f"{name} must be {limit}, not {value!r}.")
     return number
 
 
@@ -129,6 +134,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     defaults = Settings(google_api_key="")
     fallback = env.get("GEMINI_FALLBACK_LLM_MODEL")
+    cooldown = _number(get("LLM_COOLDOWN_SECS"), "LLM_COOLDOWN_SECS", allow_zero=True)
     return Settings(
         google_api_key=google_api_key,
         llm_provider=llm_provider,  # type: ignore[arg-type]
@@ -140,12 +146,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         gemini_fallback_llm_model=(
             defaults.gemini_fallback_llm_model if fallback is None else (fallback.strip() or None)
         ),
-        llm_timeout_secs=_positive_float(get("LLM_TIMEOUT_SECS"), "LLM_TIMEOUT_SECS")
+        llm_timeout_secs=_number(get("LLM_TIMEOUT_SECS"), "LLM_TIMEOUT_SECS")
         or defaults.llm_timeout_secs,
+        llm_cooldown_secs=cooldown if cooldown is not None else defaults.llm_cooldown_secs,
         groq_llm_model=get("GROQ_LLM_MODEL") or defaults.groq_llm_model,
         stt_model=get("GEMINI_STT_MODEL") or defaults.stt_model,
         gemini_tts_model=get("GEMINI_TTS_MODEL") or defaults.gemini_tts_model,
         voice_override=get("TTS_VOICE"),
-        piper_length_scale=_positive_float(get("PIPER_LENGTH_SCALE"), "PIPER_LENGTH_SCALE"),
+        piper_length_scale=_number(get("PIPER_LENGTH_SCALE"), "PIPER_LENGTH_SCALE"),
         business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
     )

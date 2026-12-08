@@ -84,8 +84,15 @@ Some decisions worth calling out:
   stops; the caller heard "I am" and then nothing. `ResilientGoogleLLMService` holds
   streamed text until a sentence is complete (TTS waits for that anyway), retries a
   failed request once on a fallback model, and if that fails too says "Sorry, I
-  didn't catch that, could you say it again?". A 429 sends the next few minutes of
-  requests to the fallback first. It is a workaround in the bot; Pipecat is unchanged.
+  didn't catch that, could you say it again?". It is a workaround in
+  the bot; Pipecat is unchanged.
+- **A stalling model is set aside, then tried again.** On the free tier,
+  `gemini-3.6-flash` sometimes stalls on almost every request for minutes at a
+  time, and each stall costs the caller the full 5 s timeout before the fallback
+  answers. So after the main model fails, the next turns ask the fallback first:
+  for 1 minute after a timeout or server error, doubling while it keeps failing (up
+  to 5 minutes), and for 5 minutes after a 429. Then the main model is asked first
+  again, and one good answer clears its record.
 - **Two-part answers stay one turn.** Gemini STT returns "My name is John." and
   "John Rogers" as two final transcripts, the second about 0.65 to 0.70 s after the
   caller stops. Pipecat's default wait for it is 0.60 s, so the turn used to end
@@ -106,6 +113,7 @@ All settings come from `.env`. See [.env.example](.env.example) for the full lis
 | `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | |
 | `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Tried once when the main model fails. Empty retries the main model. |
 | `LLM_TIMEOUT_SECS` | `5` | Wait for the LLM's first words before trying the fallback. |
+| `LLM_COOLDOWN_SECS` | `60` | After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
 | `GROQ_LLM_MODEL` | `openai/gpt-oss-120b` | |
 | `TTS_VOICE` | `en_US-lessac-medium` / `Kore` | Default depends on the TTS provider. Required for Cartesia (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |

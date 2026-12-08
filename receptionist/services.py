@@ -100,12 +100,14 @@ def build_tts(settings: Settings) -> TTSService:
 
 
 def _build_gemini_llm(settings: Settings, system_prompt: str) -> LLMService:
-    # A GoogleLLMService that retries a failed request on a fallback model and,
-    # if that fails too, says a short apology instead of going silent. See
+    # A GoogleLLMService that retries a failed request on a fallback model,
+    # asks the fallback first for a while after the main model fails, and if
+    # every attempt fails says a short apology instead of going silent. See
     # receptionist/resilience.py for why Pipecat's own service needs this.
     return ResilientGoogleLLMService(
         api_key=settings.google_api_key,
         fallback_model=settings.gemini_fallback_llm_model,
+        cooldown_secs=settings.llm_cooldown_secs,
         stream_idle_timeout_secs=settings.llm_timeout_secs,
         settings=ResilientGoogleLLMService.Settings(
             model=settings.gemini_llm_model,
