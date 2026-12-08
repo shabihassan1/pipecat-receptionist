@@ -44,6 +44,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.llm_service import LLMService
 from pipecat.workers.runner import WorkerRunner
 
 from receptionist.business import load_business
@@ -133,7 +134,10 @@ class TurnObserver(BaseObserver):
             r.llm_first_text_secs = r.elapsed()
         elif isinstance(data.frame, ErrorFrame):
             r.errors.append(f"{data.source}: {data.frame.error}")
-            self._done.set()
+            # An LLM error can still end in speech (the apology when every
+            # model failed), so keep collecting that turn. Any other error ends it.
+            if not isinstance(data.source, LLMService):
+                self._done.set()
 
 
 def resolve_settings(provider: str | None, tts: str | None) -> Settings:
