@@ -27,6 +27,7 @@ from pipecat.frames.frames import (
     LLMMessagesAppendFrame,
     LLMTextFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -132,6 +133,12 @@ class _TurnWatcher(FrameProcessor):
                     turn.first_text_secs = self.elapsed()
                 turn.reply += frame.text
                 self._response_had_text = True
+            elif isinstance(frame, TTSSpeakFrame):
+                # Fixed speech from the flow (a tts_say action), not from the LLM.
+                if turn.first_text_secs is None:
+                    turn.first_text_secs = self.elapsed()
+                turn.reply += f"{frame.text} "
+                self._spoke = True
             elif isinstance(frame, LLMFullResponseEndFrame):
                 self._responses = max(0, self._responses - 1)
                 self._spoke = self._spoke or self._response_had_text
@@ -150,6 +157,26 @@ class _TurnWatcher(FrameProcessor):
                 turn.errors.append(str(frame.error))
             self._changed.set()
         await self.push_frame(frame, direction)
+
+
+class SilentTTSService(TTSService):
+    """A TTS that "speaks" every sentence instantly, as a moment of silence.
+
+    It stands in for a real voice when none is wanted, so the pipeline behaves
+    as in a call: the bot's replies and its fixed speech reach the context
+    through the TTS, the same way they do in ``bot.py``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(sample_rate=16000)
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str):
+        yield TTSAudioRawFrame(
+            audio=bytes(320), sample_rate=16000, num_channels=1, context_id=context_id
+        )
 
 
 class TextCall:
@@ -174,14 +201,14 @@ class TextCall:
         self.turns: list[Turn] = []
         self._turn_timeout_secs = turn_timeout_secs
         self._watcher = _TurnWatcher(settle_secs)
-        # TTS audio is timed by a second watcher after the TTS.
+        # A real voice's first audio is timed by a second watcher after the TTS.
         self._audio_watcher = _TurnWatcher(settle_secs) if tts else None
         self.context = LLMContext()
         self._aggregators = LLMContextAggregatorPair(self.context)
         user, assistant = self._aggregators
-        processors: list[FrameProcessor] = [user, llm, self._watcher]
-        if tts is not None:
-            processors += [tts, self._audio_watcher]
+        processors: list[FrameProcessor] = [user, llm, self._watcher, tts or SilentTTSService()]
+        if self._audio_watcher is not None:
+            processors.append(self._audio_watcher)
         processors.append(assistant)
         self.ttfb = TTFBLogger()
         self.worker = PipelineWorker(

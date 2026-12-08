@@ -59,6 +59,8 @@ from receptionist.calendar import (
 from receptionist.calendar.codes import normalize_code
 from receptionist.prompts import build_system_prompt
 
+ANYTHING_ELSE = "Is there anything else I can help with?"
+
 # Callers can't hold a list in their head: offer two or three windows at most.
 MAX_OPTIONS = 3
 PARTS_OF_DAY = ("morning", "afternoon", "any")
@@ -135,19 +137,25 @@ class BookingFlow:
         functions: list[FlowsFunctionSchema],
         *,
         respond_immediately: bool = True,
+        say: str | None = None,
     ) -> NodeConfig:
         """A node with the receptionist's role and the date as of now.
 
         The role goes in as the system instruction on every node, so the date
         in it stays current and every node sees the business facts.
         """
-        return NodeConfig(
+        node = NodeConfig(
             name=name,
             role_message=build_system_prompt(self.business, self._now()),
             task_messages=_task(task),
             functions=functions,
             respond_immediately=respond_immediately,
         )
+        if say:
+            # Spoken as fixed text on entering the node, before (or instead
+            # of) anything the LLM says. It still goes into the context.
+            node["pre_actions"] = [{"type": "tts_say", "text": say}]
+        return node
 
     def global_functions(self) -> list[FlowsFunctionSchema]:
         """Tools available in every node: an emergency can come up at any step."""
@@ -203,7 +211,24 @@ class BookingFlow:
             respond_immediately=False,
         )
 
-    def wrap_up_node(self, outcome: str) -> NodeConfig:
+    def wrap_up_node(self, outcome: str = "", *, announce: str | None = None) -> NodeConfig:
+        """The end of a task: tell the caller how it went, then offer more help.
+
+        A committed change (a booking, a move, a cancellation, a callback) is
+        ``announce``d as fixed text, not left to the LLM. It is the one thing
+        the caller must hear, so it can't depend on a model that might fail
+        at that moment and say "could you say that once more?" instead. It is
+        also faster: the turn needs no second LLM request.
+        """
+        if announce:
+            return self._node(
+                "wrap_up",
+                f"You just told the caller: {announce} If they need anything else, use the "
+                "tools as in the rest of the call. If not, say a short goodbye.",
+                self._menu(),
+                respond_immediately=False,
+                say=f"{announce} {ANYTHING_ELSE}",
+            )
         return self._node(
             "wrap_up",
             f"{outcome} Then ask if there is anything else. If there is, use the tools as "
@@ -672,17 +697,10 @@ class BookingFlow:
             "confirmation_code": appointment.confirmation,
             "say_code": spell_code(appointment.confirmation),
         }, self.wrap_up_node(
-            f"The visit is booked {window}. Tell the caller, then give the confirmation code "
-            f"{self._code_instruction(appointment.confirmation)} Say the technician calls "
-            "about 30 minutes before arriving."
+            announce=f"You're booked for {window}. Your confirmation code is "
+            f"{spell_code(appointment.confirmation)}. The technician will call about 30 "
+            "minutes before arriving."
         )
-
-    @staticmethod
-    def _code_instruction(code: str) -> str:
-        # Letters alone are easy to mishear on a call (B, D, E, P, T, V all
-        # sound alike), so the code is said with the phonetic alphabet. Models
-        # tend to shorten it to "D N K E" unless told exactly what to say.
-        return f"word for word, exactly like this: {spell_code(code)}."
 
     # --- Handlers: an existing booking --------------------------------------------
 
@@ -733,12 +751,12 @@ class BookingFlow:
         try:
             await self.calendar.cancel(selected["id"])
         except AppointmentNotFound:
-            outcome = "That visit was already cancelled. Tell the caller."
+            announce = "That visit had already been cancelled."
         else:
             logger.info(f"Cancelled {selected['code']} ({selected['window']}).")
-            outcome = f"The visit {selected['window']} is cancelled. Tell the caller."
+            announce = f"Done. Your visit {selected['window']} is cancelled."
         self._state.get("found", {}).pop(selected["code"], None)
-        return {"status": "cancelled"}, self.wrap_up_node(outcome)
+        return {"status": "cancelled"}, self.wrap_up_node(announce=announce)
 
     async def keep_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
@@ -786,8 +804,8 @@ class BookingFlow:
             "confirmation_code": moved.confirmation,
             "say_code": spell_code(moved.confirmation),
         }, self.wrap_up_node(
-            f"The visit is moved to {window}. Tell the caller, then give the new confirmation "
-            f"code {self._code_instruction(moved.confirmation)}"
+            announce=f"Done. Your visit is now {window}. Your new confirmation code is "
+            f"{spell_code(moved.confirmation)}."
         )
 
     # --- Handlers: messages and emergencies ---------------------------------------
@@ -807,14 +825,13 @@ class BookingFlow:
             f"{details['phone']}, {details.get('address', '')}: {reason}"
         )
         if urgent:
-            outcome = (
-                "The urgent callback is logged. Tell the caller the on-call technician will "
-                "call them right back, and to call 911 if anyone is in danger."
+            announce = (
+                "The on-call technician will call you right back. If anyone is in danger, call 911."
             )
         else:
-            outcome = "The message is taken. Tell the caller the office will call them back."
+            announce = "I've passed your message on, and the office will call you back."
         return {"status": "recorded", "phone_digits": details["phone_spoken"]}, self.wrap_up_node(
-            outcome
+            announce=announce
         )
 
     async def record_callback(self, args: FlowArgs, fm: FlowManager):

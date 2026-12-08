@@ -82,12 +82,21 @@ async def test_a_caller_books_a_visit(business, calendar, store, model):
         turn = await c.say("Eight to ten works.")
         assert turn.node == "read_back"
 
-        model.next(call("confirm_booking"), say("You're booked."))
+        model.next(call("confirm_booking"))
         turn = await c.say("Yes, that's all right.")
 
     assert turn.node == "wrap_up"
     booked = result_of(turn.tool_calls[0])
     assert booked["status"] == "booked"
+    # The confirmation is fixed speech, so it needed no second LLM request.
+    assert turn.llm_requests == 1
+    assert turn.reply.startswith(
+        "You're booked for tomorrow, Wednesday the 9th, between 8 and 10 in the morning. "
+        f"Your confirmation code is {booked['say_code']}."
+    )
+    # The next step's task repeats it, so the model knows what the caller heard.
+    last = c.context.get_messages()[-1]
+    assert last["role"] == "developer" and booked["say_code"] in last["content"]
     [appointment] = store.find("5550142233")
     assert appointment.confirmation == booked["confirmation_code"]
     assert appointment.slot.key == "2026-12-09T08:00"
@@ -101,7 +110,7 @@ async def test_confirm_booking_is_only_ever_offered_in_the_read_back(business, c
         await book_up_to_read_back(c, model)
         model.next(call("hold_slot", slot_id=first_option), say("Let me read that back."))
         await c.say("Eight to ten.")
-        model.next(call("confirm_booking"), say("You're booked."))
+        model.next(call("confirm_booking"))
         await c.say("Yes.")
 
     offered_confirm = [r for r in model.requests if "confirm_booking" in r.tools]
@@ -140,7 +149,7 @@ async def test_a_window_taken_mid_call_is_offered_again_elsewhere(
         model.next(call("hold_slot", slot_id=first_option), say("Let me read that back."))
         turn = await c.say("Ten to noon is fine.")
         assert turn.node == "read_back"
-        model.next(call("confirm_booking"), say("You're booked."))
+        model.next(call("confirm_booking"))
         await c.say("Yes.")
 
     [mine] = store.find("5550142233")
@@ -178,7 +187,7 @@ async def test_a_caller_reschedules(business, calendar, store, model):
         model.next(call("hold_slot", slot_id=first_option), say("Move it to Thursday 8 to 10?"))
         turn = await c.say("The first one.")
         assert turn.node == "confirm_reschedule"
-        model.next(call("confirm_reschedule"), say("Done, it's moved."))
+        model.next(call("confirm_reschedule"))
         turn = await c.say("Yes, please.")
 
     moved = result_of(turn.tool_calls[0])
@@ -204,10 +213,11 @@ async def test_a_caller_cancels_after_confirming(business, calendar, store, mode
         # Nothing is cancelled until the caller says yes.
         assert store.find("5550142233") == [original]
 
-        model.next(call("confirm_cancellation"), say("It's cancelled."))
+        model.next(call("confirm_cancellation"))
         turn = await c.say("Yes, cancel it.")
 
     assert turn.node == "wrap_up"
+    assert turn.reply.startswith("Done. Your visit tomorrow, Wednesday the 9th")
     assert store.find("5550142233") == []
 
 
@@ -227,10 +237,7 @@ async def test_an_emergency_mid_booking_gets_the_urgent_callback(business, calen
         slot = store.schedule.slot_for_key("2026-12-09T08:00")
         assert {o.slot: o.free for o in store.open_slots(slot.start.date(), 1)}[slot] == 2
 
-        model.next(
-            call("record_callback", name="Dana Whitfield", phone=PHONE, reason="burst pipe"),
-            say("The on-call technician will call you right back."),
-        )
+        model.next(call("record_callback", name="Dana Whitfield", phone=PHONE, reason="burst pipe"))
         turn = await c.say("555 014 2233, Dana Whitfield.")
 
     assert turn.node == "wrap_up"
