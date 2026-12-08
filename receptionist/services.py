@@ -247,7 +247,7 @@ def _build_openai_compatible_llm(settings: Settings, system_prompt: str) -> LLMS
     # Any server with an OpenAI-style chat completions API: OpenRouter,
     # Together, Fireworks, or a local Ollama or vLLM server.
     provider = "openai-compatible"
-    return OpenAILLMService(
+    llm = OpenAILLMService(
         api_key=settings.openai_compatible_api_key or NO_API_KEY,
         base_url=_needs(
             settings.openai_compatible_base_url, provider, "OPENAI_COMPATIBLE_BASE_URL"
@@ -257,6 +257,11 @@ def _build_openai_compatible_llm(settings: Settings, system_prompt: str) -> LLMS
             system_instruction=system_prompt,
         ),
     )
+    # Each step of the call flow sends its instructions as a "developer"
+    # message. That role is OpenAI's own; many compatible servers don't know
+    # it, so send those messages as "user" messages instead.
+    llm.supports_developer_role = False
+    return llm
 
 
 _LLM_BUILDERS: dict[LLMProvider, Callable[[Settings, str], LLMService]] = {

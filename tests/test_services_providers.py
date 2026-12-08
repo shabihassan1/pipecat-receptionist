@@ -155,6 +155,18 @@ def test_openai_compatible_without_a_key_never_sends_the_openai_key(compatible, 
     assert llm._client.api_key not in ("env-openai-key", "test-openai")
 
 
+def test_openai_compatible_sends_step_instructions_as_user_messages(compatible):
+    # The call flow sends each step's instructions as a "developer" message, a
+    # role many OpenAI-compatible servers don't accept.
+    assert build_llm(compatible, PROMPT).supports_developer_role is False
+
+
+def test_openai_itself_keeps_the_developer_role(settings):
+    assert build_llm(
+        dataclasses.replace(settings, llm_provider="openai"), PROMPT
+    ).supports_developer_role
+
+
 def test_openai_compatible_with_a_key(compatible):
     llm = build_llm(dataclasses.replace(compatible, openai_compatible_api_key="c"), PROMPT)
 

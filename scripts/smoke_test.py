@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -164,7 +165,7 @@ def resolve_settings(provider: str | None, tts: str | None) -> Settings:
 async def run_turn(question: str, settings: Settings) -> TurnResult:
     business = load_business(settings.business_file)
 
-    llm = build_llm(settings, build_system_prompt(business))
+    llm = build_llm(settings, build_system_prompt(business, datetime.now(UTC)))
     tts = build_tts(settings)
     context = LLMContext()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)

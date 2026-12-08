@@ -2,7 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from receptionist.config import DEFAULT_BUSINESS_FILE, ConfigError, load_settings
+from receptionist.config import (
+    DEFAULT_BOOKING_DB,
+    DEFAULT_BUSINESS_FILE,
+    ConfigError,
+    load_settings,
+)
 
 
 def test_defaults_to_gemini():
@@ -18,6 +23,7 @@ def test_defaults_to_gemini():
     assert settings.tts_voice == "en_US-kristin-medium"
     assert settings.piper_length_scale is None
     assert settings.business_file == DEFAULT_BUSINESS_FILE
+    assert settings.booking_db == DEFAULT_BOOKING_DB
 
 
 def test_missing_google_key_is_an_error():
@@ -66,12 +72,14 @@ def test_overrides_from_env():
             "GEMINI_LLM_MODEL": "gemini-3.5-flash",
             "PIPER_VOICE": "en_US-ljspeech-medium",
             "BUSINESS_FILE": "other.yaml",
+            "BOOKING_DB": "elsewhere/calendar.db",
         }
     )
 
     assert settings.llm_model == "gemini-3.5-flash"
     assert settings.tts_voice == "en_US-ljspeech-medium"
     assert settings.business_file == Path("other.yaml")
+    assert settings.booking_db == Path("elsewhere/calendar.db")
 
 
 def test_cartesia_needs_its_key():

@@ -59,6 +59,8 @@ VOICE_ID_SOURCES: dict[TTSProvider, str] = {
     "elevenlabs": "an ElevenLabs voice id (copy one from https://elevenlabs.io/app/voice-library)",
 }
 DEFAULT_BUSINESS_FILE = Path(__file__).resolve().parent.parent / "data" / "business.yaml"
+# The booking calendar. Created on first run; *.db files are git-ignored.
+DEFAULT_BOOKING_DB = Path(__file__).resolve().parent.parent / "data" / "bookings.db"
 
 
 class ConfigError(ValueError):
@@ -130,6 +132,7 @@ class Settings:
     piper_length_scale: float | None = None
 
     business_file: Path = DEFAULT_BUSINESS_FILE
+    booking_db: Path = DEFAULT_BOOKING_DB
 
     @property
     def stt_model(self) -> str:
@@ -315,4 +318,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         gemini_tts_voice=get("GEMINI_TTS_VOICE") or defaults.gemini_tts_voice,
         piper_length_scale=_number(get("PIPER_LENGTH_SCALE"), "PIPER_LENGTH_SCALE"),
         business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
+        booking_db=Path(get("BOOKING_DB") or defaults.booking_db),
     )

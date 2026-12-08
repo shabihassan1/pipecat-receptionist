@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from receptionist.business import Business
+from datetime import datetime, time
+
+from receptionist.business import WEEKDAYS, BookingRules, Business
 
 _INSTRUCTIONS = """\
 You are {receptionist}, the phone receptionist for {business}. You are on a live \
@@ -31,15 +33,20 @@ fact is not listed, say you are not sure and offer to have someone call back.
 
 What you can do:
 - Answer questions about the business.
-- You cannot book, schedule or confirm appointments, so never offer to, and \
-never ask whether the caller wants to schedule, book or set up a visit. When a \
-caller wants an appointment, or asks for anything you cannot answer, offer to \
-take a message so the office can call them back. \
-Collect their name, the best phone number, their address or town, and a short \
-description of the problem, one detail per question. Then read the details \
-back in one sentence to confirm them.
-- If the caller describes an emergency from the list below, tell them the \
-safety advice first, then take their details for an urgent callback.
+- Book, reschedule and cancel visits, and take messages, with the tools you \
+are given. The call moves through steps. Each step's instructions arrive as a \
+separate message, with the tools for that step. Follow them and use only those \
+tools.
+- Never say a visit is booked, moved or cancelled unless a tool result says \
+so. Offer only the arrival windows a tool returned; never make up a time.
+- Ask for one detail at a time. Read phone numbers back digit by digit, and \
+spell confirmation codes exactly as the tool result spells them.
+- If the caller describes an emergency from the list below, call \
+report_emergency at once, whatever step the call is in.
+
+The date: it is {now} where the business is ({time_zone}). Work out dates \
+such as "tomorrow" or "next Tuesday" from this, and pass dates to tools as \
+YYYY-MM-DD.
 
 Business facts:
 {facts}
@@ -78,13 +85,40 @@ def render_business_facts(business: Business) -> str:
         lines.append("Emergency service: not available.")
 
     lines += [f"Policy: {policy}" for policy in business.policies]
+    lines.append(f"Booking: {describe_booking(business.booking)}")
     return "\n".join(lines)
 
 
-def build_system_prompt(business: Business) -> str:
-    """Build the receptionist's system prompt for a business."""
+def _clock(moment: datetime | time) -> str:
+    """8:00 AM as "8 AM", 2:30 PM as "2:30 PM"."""
+    return f"{moment:%I:%M %p}".lstrip("0").replace(":00", "")
+
+
+def describe_booking(rules: BookingRules) -> str:
+    """The booking rules in one sentence, so the bot can answer "can you come on Sunday?"."""
+    days = [
+        f"{name.title()} {_clock(day.first_start)} to {_clock(day.last_end)}"
+        for index, name in enumerate(WEEKDAYS)
+        if (day := rules.days.get(index))
+    ]
+    hours = rules.window.total_seconds() / 3600
+    return (
+        f"visits are booked in {hours:g}-hour arrival windows: {'; '.join(days)}. "
+        f"Callers can book up to {rules.horizon_days} days ahead, today included."
+    )
+
+
+def build_system_prompt(business: Business, now: datetime) -> str:
+    """Build the receptionist's system prompt for a business, as of ``now``.
+
+    The date matters: "tomorrow" means nothing to the model without it, so
+    each call builds the prompt when it starts.
+    """
+    local = now.astimezone(business.booking.time_zone)
     return _INSTRUCTIONS.format(
         receptionist=business.receptionist_name,
         business=business.name,
+        now=f"{local:%A, %B} {local.day}, {local.year}, {_clock(local)}",
+        time_zone=business.booking.time_zone.key,
         facts=render_business_facts(business),
     )
