@@ -83,8 +83,8 @@ Some decisions worth calling out:
   "high demand", even one raised after the first words, into a non-fatal error and
   stops; the caller heard "I am" and then nothing. `ResilientGoogleLLMService` holds
   streamed text until a sentence is complete (TTS waits for that anyway), retries a
-  failed request once on a fallback model, and if that fails too says "Sorry, I
-  didn't catch that, could you say it again?". It is a workaround in
+  failed request once on a fallback model, and if that fails too says "Sorry, I'm
+  having trouble on my end. Could you say that once more?". It is a workaround in
   the bot; Pipecat is unchanged.
 - **A stalling model is set aside, then tried again.** On the free tier,
   `gemini-3.6-flash` sometimes stalls on almost every request for minutes at a

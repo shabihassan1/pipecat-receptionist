@@ -407,3 +407,11 @@ def test_without_a_fallback_there_is_no_cooldown(monkeypatch):
     run(collect(llm))
 
     assert api.models == [MAIN, MAIN, MAIN]
+
+
+def test_the_apology_takes_the_blame_and_stays_short():
+    # The old wording, "Sorry, I didn't catch that", blamed the caller for a
+    # failure on the bot's side.
+    assert "on my end" in FALLBACK_APOLOGY
+    assert "catch" not in FALLBACK_APOLOGY
+    assert len(FALLBACK_APOLOGY.split()) <= 15

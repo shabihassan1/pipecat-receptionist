@@ -34,8 +34,8 @@ here, in the bot, without changing Pipecat:
    seconds. A timeout or server error rests it for one minute, doubling while
    it keeps failing, up to five minutes. When the cooldown ends, the main
    model is asked first again, and one good answer from it clears the record.
-4. If every attempt fails, the bot says a short fixed apology, so the caller
-   knows to repeat themselves.
+4. If every attempt fails, the bot says a short fixed apology that takes the
+   blame, so the caller knows to repeat themselves.
 5. A failure after the first sentence was released ends the reply after the
    last complete sentence: the caller has heard something whole, and starting
    the answer again would be worse than stopping.
@@ -57,8 +57,9 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.utils.string import match_endofsentence
 
-# Said when no model could answer. Short, and it tells the caller what to do.
-FALLBACK_APOLOGY = "Sorry, I didn't catch that, could you say it again?"
+# Said when no model could answer. Short, it takes the blame (the caller was
+# clear; the bot failed), and it tells the caller what to do.
+FALLBACK_APOLOGY = "Sorry, I'm having trouble on my end. Could you say that once more?"
 
 # HTTP statuses worth another attempt: timeouts, rate limits and server errors.
 _RETRYABLE_CLIENT_CODES = frozenset({408, 429})
