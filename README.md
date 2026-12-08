@@ -269,13 +269,15 @@ flowchart LR
   business's time zone, so the model can turn "tomorrow" into a date. The tools
   hand back each window ready to say ("tomorrow, Wednesday the 9th, between 8 and
   10 in the morning"), at most three at a time.
-- **What was done is said by code.** Once a booking, a move, a cancellation or a
-  callback is saved, the bot says so in fixed words ("You're booked for tomorrow,
-  Wednesday the 9th, between 8 and 10 in the morning. Your confirmation code is K
-  as in kilo, 7, ..."), not through the LLM. It's the one thing the caller must
-  hear. In a live test run the model failed at exactly that moment, and the caller
-  heard "could you say that once more?" instead of their code. Fixed words also
-  save an LLM request on that turn.
+- **What the caller must hear is said by code.** The read-back before a booking,
+  the "just to confirm" before a cancellation or a move, and the outcome once it is
+  saved ("You're booked for tomorrow, Wednesday the 9th, between 8 and 10 in the
+  morning. Your confirmation code is K as in kilo, 7, ...") are fixed words, not
+  LLM output. Live test runs showed why: when the model failed at those moments,
+  the caller heard "could you say that once more?" instead of their code, and in
+  one call the caller's later "yes" confirmed a booking whose read-back they had
+  never heard. Fixed words also save an LLM request on each of those turns. The
+  model takes over again for the caller's answer.
 - **Inside a step the model still talks naturally,** so "actually, make it
   Thursday" works.
 - **Phone numbers are read back digit by digit**, in groups, because callers
@@ -493,8 +495,12 @@ request:
 | Turn | LLM requests | First words after the caller's turn, when no request took over 4 s |
 |---|---|---|
 | Plain reply (a question, an answer) | 1 | 1.0 to 3.6 s (7 turns) |
-| Tool call that moves to the next step (start booking, hold a window, find a booking) | 2 | 2.0 to 3.1 s (6 turns) |
-| Booking, cancellation saved: the confirmation is fixed speech | 1 | 0.7 to 1.1 s (3 turns) |
+| Tool call that moves to a step where the model speaks next (start a booking, record details) | 2 | 2.0 to 3.1 s (6 turns, some measured before the change below) |
+| Tool call that moves to a step that opens with fixed words (a booking or cancellation saved) | 1 | 0.7 to 1.1 s (3 turns) |
+
+Since those runs, holding a window, finding a booking and starting a cancellation
+or a move also open with fixed words (the read-back and the confirmation
+questions), so those turns take one LLM request too.
 
 That evening was a bad one: `gemini-3.6-flash` returned 429 on nearly every
 request, and `gemini-3.5-flash-lite` stalled past the 5 s timeout on about half.

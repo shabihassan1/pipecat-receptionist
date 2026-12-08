@@ -217,10 +217,13 @@ async def test_the_read_back_contains_every_detail_to_check(flow, fm):
 
     _, node = await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
 
-    task = node["task_messages"][0]["content"]
+    # Spoken in fixed words on entering the read-back, not left to the model.
+    assert node["respond_immediately"] is False
+    [read_back] = node["pre_actions"]
+    assert read_back["type"] == "tts_say"
     for detail in ("Dana Whitfield", "5 5 5, 0 1 4, 2 2 3 3", "12 Alder Way", "leaky tap"):
-        assert detail in task
-    assert "tomorrow, Wednesday the 9th, between 8 and 10 in the morning" in task
+        assert detail in read_back["text"]
+    assert "tomorrow, Wednesday the 9th, between 8 and 10 in the morning" in read_back["text"]
 
 
 async def test_the_code_is_spoken_by_code_spelled_with_the_phonetic_alphabet(flow, fm, monkeypatch):
@@ -277,7 +280,7 @@ async def test_corrected_details_are_validated_and_read_back_again(flow, fm):
 
     _, node = await flow.correct_details({"address": "14 Alder Way"}, fm)
     assert node_name(node) == "read_back"
-    assert "14 Alder Way" in node["task_messages"][0]["content"]
+    assert "14 Alder Way" in node["pre_actions"][0]["text"]
 
 
 # --- Existing bookings ----------------------------------------------------------
@@ -303,6 +306,20 @@ async def test_only_bookings_this_call_looked_up_can_be_cancelled(flow, fm, stor
     result, node = await flow.start_cancellation({"confirmation_code": codes[1]}, fm)
     assert node_name(node) == "confirm_cancellation"
     assert fm.state["selected"] == codes[1]
+    assert node["pre_actions"][0]["text"] == (
+        "Just to confirm, you'd like to cancel your visit Thursday the 10th, between 8 and 10 "
+        "in the morning?"
+    )
+
+
+async def test_several_visits_found_are_read_out_and_the_caller_asked_which(flow, fm, store):
+    await book_two(store)
+
+    _, node = await flow.find_booking({"phone": "5550142233"}, fm)
+
+    said = node["pre_actions"][0]["text"]
+    assert said.startswith("I found 2 visits under that number: tomorrow, Wednesday the 9th")
+    assert said.endswith("Which one is it?")
 
 
 async def test_with_one_booking_found_a_garbled_code_still_means_that_one(flow, fm, store):

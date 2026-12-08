@@ -162,6 +162,26 @@ class BookingFlow:
             node["pre_actions"] = [{"type": "tts_say", "text": say}]
         return node
 
+    def _spoken_node(
+        self, name: str, said: str, task: str, functions: list[FlowsFunctionSchema]
+    ) -> NodeConfig:
+        """A node that opens with fixed words, then lets the LLM handle the answer.
+
+        Used where the caller must hear exactly this before answering: the
+        read-back before a booking, the question before a cancellation or a
+        move, and the outcome once a change is saved. If the LLM were asked to
+        say it, a failed request would leave the caller hearing "could you say
+        that once more?" instead, and a later "yes" would answer a question they
+        never heard. Fixed words also save an LLM request on the turn.
+        """
+        return self._node(
+            name,
+            f'You just said to the caller: "{said}" {task}',
+            functions,
+            respond_immediately=False,
+            say=said,
+        )
+
     def global_functions(self) -> list[FlowsFunctionSchema]:
         """Tools available in every node: an emergency can come up at any step."""
         return [
@@ -219,21 +239,16 @@ class BookingFlow:
     def wrap_up_node(self, outcome: str = "", *, announce: str | None = None) -> NodeConfig:
         """The end of a task: tell the caller how it went, then offer more help.
 
-        A committed change (a booking, a move, a cancellation, a callback) is
-        ``announce``d as fixed text, not left to the LLM. It is the one thing
-        the caller must hear, so it can't depend on a model that might fail
-        at that moment and say "could you say that once more?" instead. It is
-        also faster: the turn needs no second LLM request.
+        A saved change (a booking, a move, a cancellation, a callback) is
+        ``announce``d in fixed words; see ``_spoken_node``.
         """
         if announce:
-            return self._node(
+            return self._spoken_node(
                 "wrap_up",
-                f"You just told the caller: {announce} Don't repeat it unless they ask. If "
-                "they need anything else, use the tools as in the rest of the call. If not, "
-                "say a short goodbye.",
+                f"{announce} {ANYTHING_ELSE}",
+                "Don't repeat it unless they ask. If they need anything else, use the tools as "
+                "in the rest of the call. If not, say a short goodbye.",
                 self._menu(),
-                respond_immediately=False,
-                say=f"{announce} {ANYTHING_ELSE}",
             )
         return self._node(
             "wrap_up",
@@ -329,14 +344,14 @@ class BookingFlow:
 
     def read_back_node(self) -> NodeConfig:
         booking, hold = self._booking(), self._hold()
-        return self._node(
+        return self._spoken_node(
             "read_back",
-            "Read the booking back in one or two sentences and ask if it is all correct: "
-            f"{booking['name']}, phone {booking['phone_spoken']}, at {booking['address']}, "
-            f"for {booking.get('issue', 'the visit')}, {hold['window']}. Only when the caller "
-            "clearly says it is all correct, call confirm_booking; if the answer is anything "
-            "else, ask again. If a detail is wrong, call correct_details with the corrected "
-            "detail. If they want another time, call choose_different_time.",
+            f"Let me read that back. {booking['name']}, phone {booking['phone_spoken']}, at "
+            f"{booking['address']}, for {booking.get('issue', 'a visit')}, {hold['window']}. "
+            "Is that all correct?",
+            "Only when the caller clearly says it is all correct, call confirm_booking; if "
+            "the answer is unclear, ask again. If a detail is wrong, call correct_details "
+            "with the corrected detail. If they want another time, call choose_different_time.",
             [
                 _function(
                     "confirm_booking",
@@ -382,15 +397,21 @@ class BookingFlow:
         )
 
     def existing_node(self) -> NodeConfig:
-        found = "; ".join(
-            f"{b['name']}, {b['window']} (confirmation code {b['code']})"
-            for b in self._state_value("found").values()
-        )
-        return self._node(
+        found = list(self._state_value("found").values())
+        if len(found) == 1:
+            said = (
+                f"I found a visit for {found[0]['name']} {found[0]['window']}. Would you like "
+                "to move it, or cancel it?"
+            )
+        else:
+            visits = "; and ".join(f"{b['window']}, for {b['name']}" for b in found)
+            said = f"I found {len(found)} visits under that number: {visits}. Which one is it?"
+        codes = "; ".join(f"{b['window']}: confirmation code {b['code']}" for b in found)
+        return self._spoken_node(
             "existing_booking",
-            f"Booked under that number: {found}. Read the name and window back to make sure "
-            "it is the right visit, and ask what the caller would like to do. To cancel, call "
-            "start_cancellation; to move it, call start_reschedule.",
+            said,
+            f"The visits and their codes: {codes}. To cancel one, call start_cancellation; to "
+            "move one, call start_reschedule. If none is the caller's, offer to take a message.",
             [
                 _function(
                     "start_cancellation",
@@ -411,10 +432,10 @@ class BookingFlow:
 
     def confirm_cancel_node(self) -> NodeConfig:
         selected = self._selected()
-        return self._node(
+        return self._spoken_node(
             "confirm_cancellation",
-            f"Ask the caller to confirm they want to cancel the visit {selected['window']}. "
-            "If they say yes, call confirm_cancellation. If not, call keep_booking.",
+            f"Just to confirm, you'd like to cancel your visit {selected['window']}?",
+            "If the caller clearly says yes, call confirm_cancellation. If not, call keep_booking.",
             [
                 _function(
                     "confirm_cancellation",
@@ -427,11 +448,12 @@ class BookingFlow:
 
     def reschedule_read_back_node(self) -> NodeConfig:
         selected, hold = self._selected(), self._hold()
-        return self._node(
+        return self._spoken_node(
             "confirm_reschedule",
-            f"Ask the caller to confirm moving the visit from {selected['window']} to "
-            f"{hold['window']}. If they say yes, call confirm_reschedule. If they want another "
-            "time, call choose_different_time.",
+            f"Just to confirm, move your visit from {selected['window']} to {hold['window']}?",
+            "If the caller clearly says yes, call confirm_reschedule. If they want another "
+            "time, call choose_different_time. If they'd rather keep the visit as it was, call "
+            "keep_booking.",
             [
                 _function(
                     "confirm_reschedule",
@@ -439,6 +461,7 @@ class BookingFlow:
                     self.confirm_reschedule,
                 ),
                 self._different_time_function(),
+                _function("keep_booking", "The caller wants to keep the visit.", self.keep_booking),
             ],
         )
 
@@ -811,7 +834,12 @@ class BookingFlow:
 
     async def keep_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        return {"status": "kept"}, self.wrap_up_node("The visit stays as booked.")
+        # A window held for a move that won't happen goes back at once.
+        await self.calendar.release(self.call_id)
+        self._state.pop("hold", None)
+        return {"status": "kept"}, self.wrap_up_node(
+            "The visit stays as it was booked. Tell the caller."
+        )
 
     async def start_reschedule(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
