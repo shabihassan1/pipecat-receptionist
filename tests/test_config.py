@@ -8,6 +8,8 @@ from receptionist.config import DEFAULT_BUSINESS_FILE, ConfigError, load_setting
 def test_defaults_to_gemini():
     settings = load_settings({"GOOGLE_API_KEY": "test-key"})
 
+    assert settings.stt_provider == "gemini"
+    assert settings.stt_model == "gemini-3.5-transcribe-live"
     assert settings.llm_provider == "gemini"
     assert settings.llm_model == settings.gemini_llm_model
     assert settings.llm_model == "gemini-3.6-flash"
@@ -37,7 +39,7 @@ def test_provider_is_case_insensitive():
 
 def test_unknown_provider_is_an_error():
     with pytest.raises(ConfigError, match="not supported"):
-        load_settings({"GOOGLE_API_KEY": "g", "LLM_PROVIDER": "openai"})
+        load_settings({"GOOGLE_API_KEY": "g", "LLM_PROVIDER": "nope"})
 
 
 def test_gemini_tts_has_its_own_default_voice():
