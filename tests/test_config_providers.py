@@ -25,8 +25,8 @@ LLM_CASES = [
     ("LLM_PROVIDER", "anthropic", "ANTHROPIC_API_KEY", {}, "claude-sonnet-4-6"),
 ]
 TTS_CASES = [
-    ("TTS_PROVIDER", "cartesia", "CARTESIA_API_KEY", {"TTS_VOICE": "voice-id"}, None),
-    ("TTS_PROVIDER", "elevenlabs", "ELEVENLABS_API_KEY", {"TTS_VOICE": "voice-id"}, None),
+    ("TTS_PROVIDER", "cartesia", "CARTESIA_API_KEY", {"CARTESIA_VOICE": "voice-id"}, None),
+    ("TTS_PROVIDER", "elevenlabs", "ELEVENLABS_API_KEY", {"ELEVENLABS_VOICE": "voice-id"}, None),
     ("TTS_PROVIDER", "openai", "OPENAI_API_KEY", {}, None),
 ]
 KEYED_CASES = STT_CASES + LLM_CASES + TTS_CASES
@@ -149,7 +149,7 @@ def test_every_hosted_provider_has_a_key_variable():
 
 
 def test_elevenlabs_needs_a_voice_id():
-    with pytest.raises(ConfigError, match="TTS_PROVIDER=elevenlabs needs TTS_VOICE"):
+    with pytest.raises(ConfigError, match="TTS_PROVIDER=elevenlabs needs ELEVENLABS_VOICE"):
         load_settings(_env(TTS_PROVIDER="elevenlabs", ELEVENLABS_API_KEY="e"))
 
 
@@ -162,7 +162,7 @@ def test_openai_tts_has_a_default_voice():
 
 def test_elevenlabs_defaults():
     settings = load_settings(
-        _env(TTS_PROVIDER="ElevenLabs", ELEVENLABS_API_KEY="e", TTS_VOICE="voice-id")
+        _env(TTS_PROVIDER="ElevenLabs", ELEVENLABS_API_KEY="e", ELEVENLABS_VOICE="voice-id")
     )
 
     assert settings.tts_voice == "voice-id"
@@ -259,7 +259,7 @@ def test_repr_never_contains_any_key_or_the_compatible_server():
         "STT_PROVIDER": "deepgram",
         "LLM_PROVIDER": "openai-compatible",
         "TTS_PROVIDER": "elevenlabs",
-        "TTS_VOICE": "voice-id",
+        "ELEVENLABS_VOICE": "voice-id",
         "OPENAI_COMPATIBLE_BASE_URL": "https://user:secret-in-url@example.test/v1",
         "OPENAI_COMPATIBLE_MODEL": "some-model",
     }

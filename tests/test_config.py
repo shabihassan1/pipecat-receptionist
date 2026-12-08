@@ -64,23 +64,23 @@ def test_overrides_from_env():
         {
             "GOOGLE_API_KEY": "g",
             "GEMINI_LLM_MODEL": "gemini-3.5-flash",
-            "TTS_VOICE": "Puck",
+            "PIPER_VOICE": "en_US-ljspeech-medium",
             "BUSINESS_FILE": "other.yaml",
         }
     )
 
     assert settings.llm_model == "gemini-3.5-flash"
-    assert settings.tts_voice == "Puck"
+    assert settings.tts_voice == "en_US-ljspeech-medium"
     assert settings.business_file == Path("other.yaml")
 
 
 def test_cartesia_needs_its_key():
     with pytest.raises(ConfigError, match="CARTESIA_API_KEY"):
-        load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "cartesia", "TTS_VOICE": "v"})
+        load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "cartesia", "CARTESIA_VOICE": "v"})
 
 
 def test_cartesia_needs_a_voice_id():
-    with pytest.raises(ConfigError, match="TTS_VOICE"):
+    with pytest.raises(ConfigError, match="TTS_PROVIDER=cartesia needs CARTESIA_VOICE"):
         load_settings({"GOOGLE_API_KEY": "g", "TTS_PROVIDER": "cartesia", "CARTESIA_API_KEY": "c"})
 
 
@@ -90,7 +90,7 @@ def test_cartesia_with_key_and_voice():
             "GOOGLE_API_KEY": "g",
             "TTS_PROVIDER": "Cartesia",
             "CARTESIA_API_KEY": "c",
-            "TTS_VOICE": "voice-id",
+            "CARTESIA_VOICE": "voice-id",
         }
     )
 
@@ -146,7 +146,7 @@ def test_repr_never_contains_keys():
             "GROQ_API_KEY": "secret-groq",
             "TTS_PROVIDER": "cartesia",
             "CARTESIA_API_KEY": "secret-cartesia",
-            "TTS_VOICE": "voice-id",
+            "CARTESIA_VOICE": "voice-id",
         }
     )
 

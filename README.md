@@ -124,9 +124,13 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini only. Tried once when the main model fails. Empty retries the main model. |
 | `LLM_TIMEOUT_SECS` | `5` | Gemini only. Wait for the LLM's first words before trying the fallback. |
 | `LLM_COOLDOWN_SECS` | `60` | Gemini only. After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
-| `TTS_VOICE` | depends on the provider | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini). Required for Cartesia and ElevenLabs (a voice id). Change it when you switch TTS providers. |
+| `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
+
+**Upgrading from an older `.env`:** the shared `TTS_VOICE` setting is gone. If it is
+still set, the bot refuses to start and names the variable to rename it to (for
+example `CARTESIA_VOICE` when `TTS_PROVIDER=cartesia`).
 
 ### Providers (bring your own key)
 
@@ -141,7 +145,7 @@ LLM_PROVIDER=openai
 OPENAI_API_KEY=your-openai-key
 TTS_PROVIDER=elevenlabs
 ELEVENLABS_API_KEY=your-elevenlabs-key
-TTS_VOICE=your-elevenlabs-voice-id
+ELEVENLABS_VOICE=your-elevenlabs-voice-id
 ```
 
 "Verified live" means the provider was run against its real API in this repo:
@@ -160,8 +164,8 @@ selection, defaults and missing keys) but nobody has run it here yet.
 | LLM | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` | Not yet |
 | LLM | `openai-compatible` | `OPENAI_COMPATIBLE_API_KEY` (optional) | none: set the server and model | Smoke test against Gemini's OpenAI-compatible endpoint (2026-12-08). Not yet against OpenRouter, Together, Fireworks, Ollama or vLLM. |
 | TTS | `piper` (default) | none | `en_US-kristin-medium` | Yes, in calls |
-| TTS | `cartesia` | `CARTESIA_API_KEY` | none: set `TTS_VOICE` | Yes, in calls |
-| TTS | `elevenlabs` | `ELEVENLABS_API_KEY` | `eleven_flash_v2_5`; set `TTS_VOICE` | Not yet |
+| TTS | `cartesia` | `CARTESIA_API_KEY` | none: set `CARTESIA_VOICE` | Yes, in calls |
+| TTS | `elevenlabs` | `ELEVENLABS_API_KEY` | `eleven_flash_v2_5`; set `ELEVENLABS_VOICE` | Not yet |
 | TTS | `openai` | `OPENAI_API_KEY` | `gpt-realtime-2.1-mini`, voice `marin` | Not yet |
 | TTS | `gemini` | `GOOGLE_API_KEY` | `gemini-3.8-flash-lite-tts`, voice `Kore` | Yes, in smoke tests |
 
@@ -203,14 +207,14 @@ Adding a provider means adding one builder function to a table in
   ```
   TTS_PROVIDER=cartesia
   CARTESIA_API_KEY=your-cartesia-key
-  TTS_VOICE=your-voice-id
+  CARTESIA_VOICE=your-voice-id
   ```
 
 - **Piper, the default, needs no key.** It runs locally on the CPU, with no account
   or quota. The default voice is `en_US-kristin-medium`, a US English female voice
   trained on public-domain recordings. Any voice from
   [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) works in
-  `TTS_VOICE`; check its model card for the training data's license.
+  `PIPER_VOICE`; check its model card for the training data's license.
 - **Gemini TTS** (`TTS_PROVIDER=gemini`) uses the same Google key, but its free tier
   allows about 10 requests a day, and Pipecat sends one per sentence.
 
@@ -258,7 +262,7 @@ Kristin is the default: a US English female voice, quick to start, at a natural
 phone pace, and trained on public-domain recordings. Lessac is slightly faster to
 start, but its dataset's license is a research license, a poor default for a
 public project. The "high" voices are richer but take about 2 s to start each
-sentence on this CPU. Any Piper voice works with `TTS_VOICE`.
+sentence on this CPU. Any Piper voice works with `PIPER_VOICE`.
 
 **End to end**, measured with a scripted WebRTC caller against `uv run bot.py`.
 Gemini STT returned its final transcript 0.64 to 0.77 s after the caller stopped

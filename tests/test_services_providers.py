@@ -192,7 +192,9 @@ def test_llm_without_key_fails(settings, provider, key_field, key_var):
 
 
 def test_elevenlabs_tts(settings):
-    tts = build_tts(dataclasses.replace(settings, tts_provider="elevenlabs", voice_override="v-1"))
+    tts = build_tts(
+        dataclasses.replace(settings, tts_provider="elevenlabs", elevenlabs_voice="v-1")
+    )
 
     assert isinstance(tts, ElevenLabsTTSService)
     assert tts._settings.voice == "v-1"
@@ -201,7 +203,7 @@ def test_elevenlabs_tts(settings):
 
 
 def test_elevenlabs_without_voice_fails(settings):
-    with pytest.raises(ValueError, match="TTS_VOICE"):
+    with pytest.raises(ValueError, match="ELEVENLABS_VOICE"):
         build_tts(dataclasses.replace(settings, tts_provider="elevenlabs"))
 
 
@@ -225,7 +227,7 @@ def test_openai_tts_uses_the_realtime_service(settings):
 )
 def test_tts_without_key_fails(settings, provider, key_field, key_var):
     no_key = dataclasses.replace(
-        settings, tts_provider=provider, voice_override="v-1", **{key_field: None}
+        settings, tts_provider=provider, elevenlabs_voice="v-1", **{key_field: None}
     )
 
     with pytest.raises(ValueError, match=key_var):
@@ -244,6 +246,4 @@ def test_defaults_match_pipecats_own():
     assert ElevenLabsTTSService(api_key="k")._settings.model == DEFAULTS.elevenlabs_tts_model
     openai_tts = OpenAIRealtimeTTSService(api_key="k")
     assert openai_tts._settings.model == DEFAULTS.openai_tts_model
-    assert (
-        openai_tts._settings.voice == dataclasses.replace(DEFAULTS, tts_provider="openai").tts_voice
-    )
+    assert openai_tts._settings.voice == DEFAULTS.openai_tts_voice

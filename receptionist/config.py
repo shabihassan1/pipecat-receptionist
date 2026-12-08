@@ -44,16 +44,16 @@ API_KEY_VARS: dict[str, str] = {
     "elevenlabs": "ELEVENLABS_API_KEY",
 }
 
-# Cartesia and ElevenLabs have no default: their voices are ids you pick in
-# their own voice libraries. OpenAI's default is Pipecat's. The Piper default is
-# trained on public-domain recordings (LibriVox), so the voice carries no
-# dataset restrictions. See "Third-party licenses" in the README.
-DEFAULT_VOICES: dict[TTSProvider, str] = {
-    "gemini": "Kore",
-    "piper": "en_US-kristin-medium",
-    "openai": "marin",
+# The variable that holds each TTS provider's voice. Each provider has its own,
+# so switching TTS_PROVIDER never hands one provider another provider's voice.
+VOICE_VARS: dict[TTSProvider, str] = {
+    "piper": "PIPER_VOICE",
+    "cartesia": "CARTESIA_VOICE",
+    "elevenlabs": "ELEVENLABS_VOICE",
+    "openai": "OPENAI_TTS_VOICE",
+    "gemini": "GEMINI_TTS_VOICE",
 }
-# Where to find a voice id for the providers that need one.
+# Where to find a voice id for the providers that have no default voice.
 VOICE_ID_SOURCES: dict[TTSProvider, str] = {
     "cartesia": "a Cartesia voice id (pick one at https://play.cartesia.ai)",
     "elevenlabs": "an ElevenLabs voice id (copy one from https://elevenlabs.io/app/voice-library)",
@@ -114,7 +114,16 @@ class Settings:
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     elevenlabs_tts_model: str = "eleven_flash_v2_5"
     openai_tts_model: str = "gpt-realtime-2.1-mini"
-    voice_override: str | None = None
+    # Voices, one per provider. Cartesia and ElevenLabs have no default: their
+    # voices are ids you pick in their own voice libraries. OpenAI's default is
+    # Pipecat's. The Piper default is trained on public-domain recordings
+    # (LibriVox), so the voice carries no dataset restrictions. See "Third-party
+    # licenses" in the README.
+    piper_voice: str = "en_US-kristin-medium"
+    cartesia_voice: str | None = None
+    elevenlabs_voice: str | None = None
+    openai_tts_voice: str = "marin"
+    gemini_tts_voice: str = "Kore"
     # Piper speaking pace: below 1.0 is faster than the voice's natural pace.
     # None keeps the voice's own pace (en_US-kristin-medium speaks at about 170
     # words a minute, a natural phone pace).
@@ -146,8 +155,15 @@ class Settings:
 
     @property
     def tts_voice(self) -> str:
-        """``TTS_VOICE`` if set, otherwise the active TTS provider's default voice."""
-        return self.voice_override or DEFAULT_VOICES.get(self.tts_provider, "")
+        """The voice for whichever TTS provider is active ("" if it has none)."""
+        voices = {
+            "piper": self.piper_voice,
+            "cartesia": self.cartesia_voice,
+            "elevenlabs": self.elevenlabs_voice,
+            "openai": self.openai_tts_voice,
+            "gemini": self.gemini_tts_voice,
+        }
+        return voices.get(self.tts_provider) or ""
 
     def __repr__(self) -> str:
         # Keep keys out of logs and tracebacks. The openai-compatible base URL
@@ -217,14 +233,26 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     llm_provider = _choice(get("LLM_PROVIDER"), "gemini", SUPPORTED_LLM_PROVIDERS, "LLM_PROVIDER")
     tts_provider = _choice(get("TTS_PROVIDER"), "piper", SUPPORTED_TTS_PROVIDERS, "TTS_PROVIDER")
 
+    voice_var = VOICE_VARS[tts_provider]  # type: ignore[index]
+    if get("TTS_VOICE"):
+        # Retired: one shared voice meant a provider switch handed, say, a
+        # Cartesia voice id to Piper. The value is never shown.
+        others = ", ".join(var for var in VOICE_VARS.values() if var != voice_var)
+        raise ConfigError(
+            "TTS_VOICE is no longer used: each TTS provider now has its own voice setting, "
+            "so switching TTS_PROVIDER can't hand one provider another provider's voice. "
+            f"Rename TTS_VOICE to {voice_var}, the voice setting for "
+            f"TTS_PROVIDER={tts_provider}. The others are {others}."
+        )
+
     _check_api_keys(
         {"STT_PROVIDER": stt_provider, "LLM_PROVIDER": llm_provider, "TTS_PROVIDER": tts_provider},
         get,
     )
 
     voice_source = VOICE_ID_SOURCES.get(tts_provider)  # type: ignore[arg-type]
-    if voice_source and not get("TTS_VOICE"):
-        raise ConfigError(f"TTS_PROVIDER={tts_provider} needs TTS_VOICE set to {voice_source}.")
+    if voice_source and not get(voice_var):
+        raise ConfigError(f"TTS_PROVIDER={tts_provider} needs {voice_var} set to {voice_source}.")
 
     base_url = get("OPENAI_COMPATIBLE_BASE_URL")
     compatible_model = get("OPENAI_COMPATIBLE_MODEL")
@@ -280,7 +308,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         gemini_tts_model=get("GEMINI_TTS_MODEL") or defaults.gemini_tts_model,
         elevenlabs_tts_model=get("ELEVENLABS_TTS_MODEL") or defaults.elevenlabs_tts_model,
         openai_tts_model=get("OPENAI_TTS_MODEL") or defaults.openai_tts_model,
-        voice_override=get("TTS_VOICE"),
+        piper_voice=get("PIPER_VOICE") or defaults.piper_voice,
+        cartesia_voice=get("CARTESIA_VOICE"),
+        elevenlabs_voice=get("ELEVENLABS_VOICE"),
+        openai_tts_voice=get("OPENAI_TTS_VOICE") or defaults.openai_tts_voice,
+        gemini_tts_voice=get("GEMINI_TTS_VOICE") or defaults.gemini_tts_voice,
         piper_length_scale=_number(get("PIPER_LENGTH_SCALE"), "PIPER_LENGTH_SCALE"),
         business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
     )

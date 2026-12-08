@@ -121,7 +121,7 @@ def _build_gemini_tts(settings: Settings) -> TTSService:
         api_key=_needs(settings.google_api_key, "gemini", "GOOGLE_API_KEY"),
         settings=GeminiTTSService.Settings(
             model=settings.gemini_tts_model,
-            voice=settings.tts_voice,
+            voice=settings.gemini_tts_voice,
             language=Language.EN_US,
             prompt=TTS_STYLE,
         ),
@@ -133,7 +133,7 @@ def _build_piper_tts(settings: Settings) -> TTSService:
     # 60 MB for a "medium" voice) on first use.
     return PiperTTSService(
         settings=PiperTTSService.Settings(
-            voice=settings.tts_voice, length_scale=settings.piper_length_scale
+            voice=settings.piper_voice, length_scale=settings.piper_length_scale
         )
     )
 
@@ -143,7 +143,8 @@ def _build_cartesia_tts(settings: Settings) -> TTSService:
     return CartesiaTTSService(
         api_key=_needs(settings.cartesia_api_key, "cartesia", "CARTESIA_API_KEY"),
         settings=CartesiaTTSService.Settings(
-            voice=_needs(settings.tts_voice, "cartesia", "TTS_VOICE"), language=Language.EN
+            voice=_needs(settings.cartesia_voice, "cartesia", "CARTESIA_VOICE"),
+            language=Language.EN,
         ),
     )
 
@@ -154,7 +155,7 @@ def _build_elevenlabs_tts(settings: Settings) -> TTSService:
         api_key=_needs(settings.elevenlabs_api_key, "elevenlabs", "ELEVENLABS_API_KEY"),
         settings=ElevenLabsTTSService.Settings(
             model=settings.elevenlabs_tts_model,
-            voice=_needs(settings.tts_voice, "elevenlabs", "TTS_VOICE"),
+            voice=_needs(settings.elevenlabs_voice, "elevenlabs", "ELEVENLABS_VOICE"),
         ),
     )
 
@@ -167,7 +168,7 @@ def _build_openai_tts(settings: Settings) -> TTSService:
         api_key=_needs(settings.openai_api_key, "openai", "OPENAI_API_KEY"),
         settings=OpenAIRealtimeTTSService.Settings(
             model=settings.openai_tts_model,
-            voice=settings.tts_voice,
+            voice=settings.openai_tts_voice,
             instructions=TTS_STYLE,
         ),
     )

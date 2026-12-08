@@ -107,7 +107,7 @@ def test_piper_pace_is_passed_through(settings, monkeypatch):
 
 def test_cartesia_provider_builds_cartesia_tts(settings):
     cartesia = dataclasses.replace(
-        settings, tts_provider="cartesia", cartesia_api_key="test-cartesia", voice_override="v-1"
+        settings, tts_provider="cartesia", cartesia_api_key="test-cartesia", cartesia_voice="v-1"
     )
     tts = build_tts(cartesia)
 
@@ -117,7 +117,7 @@ def test_cartesia_provider_builds_cartesia_tts(settings):
 
 
 def test_cartesia_without_key_fails(settings):
-    no_key = dataclasses.replace(settings, tts_provider="cartesia", voice_override="v-1")
+    no_key = dataclasses.replace(settings, tts_provider="cartesia", cartesia_voice="v-1")
 
     with pytest.raises(ValueError, match="CARTESIA_API_KEY"):
         build_tts(no_key)
@@ -126,7 +126,7 @@ def test_cartesia_without_key_fails(settings):
 def test_cartesia_without_voice_fails(settings):
     no_voice = dataclasses.replace(settings, tts_provider="cartesia", cartesia_api_key="c")
 
-    with pytest.raises(ValueError, match="TTS_VOICE"):
+    with pytest.raises(ValueError, match="CARTESIA_VOICE"):
         build_tts(no_voice)
 
 
