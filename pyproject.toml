@@ -11,6 +11,8 @@ dependencies = [
     "pipecat-ai[anthropic,cartesia,deepgram,elevenlabs,google,groq,openai,piper,runner,silero,webrtc]>=1.18.0,<1.19",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
+    # Time-zone data for zoneinfo. Windows has no system copy of it.
+    "tzdata>=2024.1",
 ]
 
 [dependency-groups]

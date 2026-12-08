@@ -67,6 +67,29 @@ emergency:
     do so. If you smell gas, leave the building and call the gas company or 911
     first.
 
+# How visits are booked. Callers pick a two-hour arrival window, and each
+# window takes as many visits as there are technicians working it.
+booking:
+  # Every time in this file, and every booking, is in this time zone.
+  time_zone: America/Chicago
+  window_hours: 2
+  technicians_per_window: 2
+  # Callers can book today and the next 13 days.
+  horizon_days: 14
+  # No window that starts within 2 hours of the call, so a technician can get there.
+  lead_time_hours: 2
+  # A picked window is held for the caller this long while they confirm.
+  hold_minutes: 5
+  # The first window starts at "from" and the last one ends at "until".
+  windows:
+    monday: { from: "8:00 AM", until: "4:00 PM" }
+    tuesday: { from: "8:00 AM", until: "4:00 PM" }
+    wednesday: { from: "8:00 AM", until: "4:00 PM" }
+    thursday: { from: "8:00 AM", until: "4:00 PM" }
+    friday: { from: "8:00 AM", until: "4:00 PM" }
+    saturday: { from: "8:00 AM", until: "12:00 PM" }
+    sunday: closed
+
 policies:
   - Licensed and insured. All work carries a one-year labor warranty.
   - We accept cash, check and all major cards.
