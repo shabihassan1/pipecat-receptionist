@@ -313,6 +313,12 @@ The `booking` section of `data/business.yaml`, checked when the bot starts:
 | `lead_time_hours` | `2` | No window that starts sooner than this from now. |
 | `hold_minutes` | `5` | How long a picked window is held while the caller confirms. |
 
+**A known limit:** an existing booking is found by phone number and then read back
+by name and window, as decided for phase 1, because callers forget codes. Anyone
+who knows a customer's number can therefore cancel or move their visit. Asking for
+the confirmation code (or texting a link) before a cancellation is a phase 2
+candidate.
+
 Not in phase 1: confirmation texts or emails (the bot logs "a confirmation text
 would be sent here"), assigning technicians, holidays, and a Google Calendar
 backend. The bot talks to the calendar through a small `CalendarStore` interface,

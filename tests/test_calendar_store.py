@@ -3,6 +3,7 @@
 Time is a fake clock, so a hold expires when a test says five minutes passed.
 """
 
+import dataclasses
 import sqlite3
 from datetime import date
 
@@ -358,3 +359,26 @@ def test_a_reschedule_rolls_back_if_the_last_step_fails(store, monkeypatch):
     assert store.find("5550142233") == [appointment]
     # The new window is still only held, so the caller can try again.
     assert store.reschedule(appointment.id, hold.id, "call-2").slot == new_slot
+
+
+def test_a_visit_that_has_started_cant_be_found_to_change(store, clock):
+    appointment = book(store, window(store, "2026-12-08T10:00"), "call-1")
+    assert store.find("5550142233") == [appointment]
+
+    clock.advance(hours=3, minutes=1)  # 10:01: the technician may be on the way
+
+    assert store.find("5550142233") == []
+
+
+def test_holds_over_a_lowered_capacity_are_refused_as_taken(tmp_path, rules, clock):
+    # Another process opened the calendar with fewer technicians while two
+    # holds were live. The trigger refuses the second confirm, as SlotTaken.
+    path = tmp_path / "calendar.db"
+    store = SQLiteCalendarStore(path, rules, clock=clock)
+    slot = window(store)
+    first, second = store.hold(slot, "call-1"), store.hold(slot, "call-2")
+    SQLiteCalendarStore(path, dataclasses.replace(rules, capacity=1), clock=clock)
+
+    store.confirm(first.id, "call-1", details())
+    with pytest.raises(SlotTaken):
+        store.confirm(second.id, "call-2", details())

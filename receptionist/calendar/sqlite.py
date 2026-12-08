@@ -232,7 +232,7 @@ class SQLiteCalendarStore:
         return result
 
     def find(self, phone: str) -> list[Appointment]:
-        """Upcoming confirmed appointments for a phone number (normalized digits)."""
+        """Confirmed appointments that haven't started yet, for a phone number (ten digits)."""
         now = self.now()
         with self._connection() as conn:
             rows = conn.execute(
@@ -241,7 +241,9 @@ class SQLiteCalendarStore:
                 (phone,),
             ).fetchall()
         appointments = [self._appointment(row) for row in rows]
-        return [a for a in appointments if a.slot.end > now]
+        # A visit that has started can't be changed over the phone: the
+        # technician may already be on the way.
+        return [a for a in appointments if a.slot.start > now]
 
     # --- Writing ----------------------------------------------------------
 
@@ -324,6 +326,19 @@ class SQLiteCalendarStore:
     def _confirm_row(
         self, conn: sqlite3.Connection, hold_id: int, details: Details, now: datetime
     ) -> None:
+        try:
+            self._update_to_confirmed(conn, hold_id, details, now)
+        except sqlite3.IntegrityError as e:
+            # The trigger refused: the window already has its full count of
+            # confirmed visits. Only possible if the capacity was lowered while
+            # holds were live, but it is still a window that's taken.
+            if "capacity" in str(e):
+                raise SlotTaken(f"hold {hold_id}: the window is at capacity") from e
+            raise
+
+    def _update_to_confirmed(
+        self, conn: sqlite3.Connection, hold_id: int, details: Details, now: datetime
+    ) -> None:
         conn.execute(
             "UPDATE appointments SET status = 'confirmed', hold_expires_at = NULL, "
             "confirmation = ?, name = ?, phone = ?, address = ?, issue = ?, updated_at = ? "
@@ -348,6 +363,7 @@ class SQLiteCalendarStore:
         Raises:
             HoldNotFound: if the hold isn't this call's, or isn't held anymore.
             HoldExpired: if the hold ran out; the window may have gone since.
+            SlotTaken: if the window was full anyway (the capacity was lowered).
         """
         now = self.now()
         with self._write() as conn:

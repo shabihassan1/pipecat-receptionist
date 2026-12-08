@@ -29,6 +29,7 @@ caller talks over the bot, so a booking is never left half-written.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from typing import Any
@@ -62,6 +63,8 @@ from receptionist.prompts import build_system_prompt
 
 ANYTHING_ELSE = "Is there anything else I can help with?"
 
+TEXT_LIMITS = {"name": 60, "address": 120, "issue": 120}
+
 # Callers can't hold a list in their head: offer two or three windows at most.
 MAX_OPTIONS = 3
 PARTS_OF_DAY = ("morning", "afternoon", "any")
@@ -94,6 +97,15 @@ def _letters_and_digits(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
+_STREET_WORDS = {"street": "st", "avenue": "ave", "road": "rd", "drive": "dr", "lane": "ln"}
+
+
+def _street(text: str) -> str:
+    """A street line in a comparable form: "2140 Larch Street" and "2140 larch st" match."""
+    words = "".join(ch if ch.isalnum() else " " for ch in text.lower()).split()
+    return " ".join(_STREET_WORDS.get(w, w) for w in words)
+
+
 def _text(args: FlowArgs, key: str, limit: int = 200) -> str:
     """A free-text argument, stripped and capped. Missing or not a string gives "".
 
@@ -120,6 +132,9 @@ class BookingFlow:
         self.call_id = call_id
         # The flow manager's state, once a handler has run. See "State" below.
         self._state: dict[str, Any] = {}
+        # Saving handlers run one at a time, and each saves at most once; see _once.
+        self._saving = asyncio.Lock()
+        self._saved: dict[str, tuple[Result, NodeConfig | None]] = {}
 
     # --- Shared helpers ------------------------------------------------------
 
@@ -590,8 +605,17 @@ class BookingFlow:
         return phone, None
 
     def _is_business_address(self, address: str) -> bool:
-        street = self.business.address.split(",")[0]
-        return _letters_and_digits(street) in _letters_and_digits(address)
+        """Whether an address is the business's own: the same street, and no other town."""
+        if not address:
+            return False
+        business_parts = self.business.address.split(",")
+        parts = address.split(",")
+        if _street(parts[0]) != _street(business_parts[0]):
+            return False
+        towns = [_letters_and_digits(t) for t in self.business.service_area.towns]
+        named = [t for t in towns if t in _letters_and_digits(",".join(parts[1:]))]
+        home = _letters_and_digits(business_parts[-1])
+        return not named or home in named
 
     def _validated_details(
         self, args: FlowArgs, fm: FlowManager, *, partial: bool
@@ -600,7 +624,9 @@ class BookingFlow:
         details: dict[str, str] = {}
         problems: list[str] = []
         for key in ("name", "address", "issue"):
-            if value := _text(args, key):
+            # Short caps: these words end up in later prompts (a booking found
+            # by phone is read back), so a long "name" can't smuggle in orders.
+            if value := _text(args, key, TEXT_LIMITS[key]):
                 details[key] = value
             elif not partial and key != "issue":
                 problems.append(f"{key} is missing")
@@ -694,8 +720,8 @@ class BookingFlow:
             nearby = [o for o in self._offerable(nearby) if o.slot != slot][:MAX_OPTIONS]
             return {
                 "status": "taken",
-                "message": "That window was just booked by someone else. Apologize briefly "
-                "and offer these instead.",
+                "message": "That window has just filled up. Apologize briefly and offer "
+                "these instead.",
                 "options": [self._option(o) for o in nearby],
             }, None
         except SlotUnavailable as e:
@@ -734,8 +760,30 @@ class BookingFlow:
         hold["id"] = renewed.id
         return True
 
+    async def _once(self, key: str, save: Callable[[], Awaitable[tuple]]) -> tuple:
+        """Run a handler that saves a change at most once per ``key``, one at a time.
+
+        A model sometimes sends the same tool call twice in one response, and
+        Pipecat runs the calls of a response in parallel. Without this, the
+        second confirm_reschedule would find the visit already moved and tell
+        the caller "nothing was moved". Here the second call waits for the
+        first and gets the same answer. The key is read on entry, before the
+        first call changes any state.
+        """
+        async with self._saving:
+            if key not in self._saved:
+                outcome = await save()
+                if outcome[0].get("status") not in ("booked", "moved", "cancelled"):
+                    return outcome  # nothing saved: a retry may do better
+                self._saved[key] = outcome
+            return self._saved[key]
+
     async def confirm_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
+        hold_id = self._state.get("hold", {}).get("id")
+        return await self._once(f"book:{hold_id}", self._confirm_booking)
+
+    async def _confirm_booking(self):
         if "hold" not in self._state:
             return {"error": "No window is held."}, self.offer_node()
         booking = self._booking()
@@ -754,7 +802,7 @@ class BookingFlow:
                 if not await self._hold_again():
                     raise
                 appointment = await self.calendar.confirm(self._hold()["id"], self.call_id, details)
-        except (HoldExpired, HoldNotFound):
+        except (HoldExpired, HoldNotFound, SlotTaken):
             self._state.pop("hold", None)
             return {"status": "window gone"}, self.offer_node(
                 "The window was taken while the details were read back. Apologize briefly. "
@@ -821,6 +869,9 @@ class BookingFlow:
 
     async def confirm_cancellation(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
+        return await self._once(f"cancel:{self._state.get('selected')}", self._confirm_cancellation)
+
+    async def _confirm_cancellation(self):
         selected = self._selected()
         try:
             await self.calendar.cancel(selected["id"])
@@ -850,6 +901,9 @@ class BookingFlow:
 
     async def confirm_reschedule(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
+        return await self._once(f"move:{self._state.get('selected')}", self._confirm_reschedule)
+
+    async def _confirm_reschedule(self):
         selected = self._selected()
         try:
             try:
@@ -862,7 +916,7 @@ class BookingFlow:
                 moved = await self.calendar.reschedule(
                     selected["id"], self._hold()["id"], self.call_id
                 )
-        except (HoldExpired, HoldNotFound):
+        except (HoldExpired, HoldNotFound, SlotTaken):
             self._state.pop("hold", None)
             return {"status": "window gone"}, self.offer_node(
                 "The new window was taken meanwhile. Apologize briefly. "

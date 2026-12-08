@@ -6,6 +6,7 @@ confused or manipulated model might send.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -366,3 +367,58 @@ async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):
     result, node = await flow.record_callback_urgent({"name": "Dana", "phone": "5550142233"}, fm)
     assert node_name(node) == "wrap_up"
     assert "right back" in node["task_messages"][0]["content"]
+
+
+# --- Duplicate calls and other edge cases ---------------------------------------
+
+
+async def test_the_same_confirm_sent_twice_at_once_books_once(flow, fm, store):
+    # Models sometimes repeat a call in one response, and Pipecat runs the
+    # calls of a response in parallel.
+    await ready_to_hold(flow, fm)
+    await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
+
+    first, second = await asyncio.gather(flow.confirm_booking({}, fm), flow.confirm_booking({}, fm))
+
+    assert first == second
+    assert first[0]["status"] == "booked"
+    assert len(store.find("5550142233")) == 1
+
+
+async def test_the_same_move_sent_twice_at_once_moves_once_and_says_so(flow, fm, store):
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
+    store.confirm(hold.id, "earlier", details())
+    await flow.find_booking({"phone": "5550142233"}, fm)
+    await flow.start_reschedule({"confirmation_code": ""}, fm)
+    await flow.hold_slot({"slot_id": "2026-12-10T08:00"}, fm)
+
+    first, second = await asyncio.gather(
+        flow.confirm_reschedule({}, fm), flow.confirm_reschedule({}, fm)
+    )
+
+    # Before the fix, the second call found the old visit gone and told the
+    # caller "nothing was moved".
+    assert first[0]["status"] == second[0]["status"] == "moved"
+    assert [a.slot.key for a in store.find("5550142233")] == ["2026-12-10T08:00"]
+
+
+@pytest.mark.parametrize(
+    ("address", "refused"),
+    [
+        ("2140 Larch Street, Unit 3, Brookfield", True),
+        ("2140 larch st", True),
+        ("2140 Larch Street, Elm Grove", False),  # the same street in another town
+        ("12140 Larch Street, Brookfield", False),
+        ("12 Alder Way", False),
+    ],
+)
+async def test_only_the_business_address_itself_is_refused(flow, fm, address, refused):
+    result, _ = await flow.record_contact_details({**CONTACT, "address": address}, fm)
+
+    assert ("business's own address" in result.get("error", "")) is refused
+
+
+async def test_caller_text_is_capped_before_it_reaches_later_prompts(flow, fm):
+    await flow.record_contact_details({**CONTACT, "name": "Dana " + "x" * 300}, fm)
+
+    assert len(fm.state["booking"]["name"]) == 60
