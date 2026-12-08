@@ -1,0 +1,260 @@
+"""Whole calls, scripted end to end, with no API key.
+
+The model is scripted (see ``scripted_llm.py``); everything else is real: the
+Gemini service with its retry layer, Pipecat Flows, the tool handlers and a
+SQLite calendar on disk. Each test walks one path through the call and then
+checks the calendar itself, not just what the bot said.
+"""
+
+from __future__ import annotations
+
+import pytest
+from google.genai.errors import ServerError
+from scripted_llm import ScriptedGemini, call, fail, say, scripted_llm
+from support import details
+
+from receptionist.business import load_business
+from receptionist.calendar import AsyncCalendar, SQLiteCalendarStore
+from receptionist.config import DEFAULT_BUSINESS_FILE
+from receptionist.text_call import TextCall, result_of
+
+PHONE = "555 014 2233"
+
+
+def first_option(result):
+    return result["options"][0]["slot_id"]
+
+
+@pytest.fixture
+def business():
+    return load_business(DEFAULT_BUSINESS_FILE)
+
+
+@pytest.fixture
+def model(monkeypatch) -> ScriptedGemini:
+    return ScriptedGemini().install(monkeypatch)
+
+
+@pytest.fixture
+def calendar(store) -> AsyncCalendar:
+    return AsyncCalendar(store)
+
+
+def text_call(business, calendar, **kwargs) -> TextCall:
+    # The scripted model answers at once, so a short settle time is plenty.
+    return TextCall(business, calendar, scripted_llm(), settle_secs=0.05, **kwargs)
+
+
+async def book_up_to_read_back(c: TextCall, model: ScriptedGemini, day="2026-12-09"):
+    """The common start of a booking: issue, details, a window offered and held."""
+    model.next(call("start_booking", issue="leaking kitchen faucet"), say("Sure. Your name?"))
+    turn = await c.say("My kitchen faucet is leaking. Can someone come out?")
+    assert turn.node == "booking_contact"
+
+    model.next(
+        call("record_contact_details", name="Dana Whitfield", phone=PHONE, address="12 Alder Way"),
+        say("What day suits you?"),
+    )
+    turn = await c.say("Dana Whitfield, 555 014 2233, 12 Alder Way in Elm Grove.")
+    assert turn.node == "offer_slots"
+
+    model.next(
+        call("check_availability", date=day, part_of_day="morning"),
+        say("I have tomorrow between 8 and 10, or 10 and noon."),
+    )
+    turn = await c.say("Tomorrow morning, please.")
+    assert turn.node == "offer_slots"
+    return result_of(turn.tool_calls[0])
+
+
+async def test_a_caller_books_a_visit(business, calendar, store, model):
+    async with text_call(business, calendar) as c:
+        offered = await book_up_to_read_back(c, model)
+        assert [o["slot_id"] for o in offered["options"]] == [
+            "2026-12-09T08:00",
+            "2026-12-09T10:00",
+        ]
+        assert offered["options"][0]["say"] == (
+            "tomorrow, Wednesday the 9th, between 8 and 10 in the morning"
+        )
+
+        model.next(call("hold_slot", slot_id=first_option), say("Let me read that back."))
+        turn = await c.say("Eight to ten works.")
+        assert turn.node == "read_back"
+
+        model.next(call("confirm_booking"), say("You're booked."))
+        turn = await c.say("Yes, that's all right.")
+
+    assert turn.node == "wrap_up"
+    booked = result_of(turn.tool_calls[0])
+    assert booked["status"] == "booked"
+    [appointment] = store.find("5550142233")
+    assert appointment.confirmation == booked["confirmation_code"]
+    assert appointment.slot.key == "2026-12-09T08:00"
+    assert appointment.details.name == "Dana Whitfield"
+    assert appointment.details.issue == "leaking kitchen faucet"
+    assert model.exhausted
+
+
+async def test_confirm_booking_is_only_ever_offered_in_the_read_back(business, calendar, model):
+    async with text_call(business, calendar) as c:
+        await book_up_to_read_back(c, model)
+        model.next(call("hold_slot", slot_id=first_option), say("Let me read that back."))
+        await c.say("Eight to ten.")
+        model.next(call("confirm_booking"), say("You're booked."))
+        await c.say("Yes.")
+
+    offered_confirm = [r for r in model.requests if "confirm_booking" in r.tools]
+    # Two requests in the read-back: the read-back itself and the confirm call.
+    assert len(offered_confirm) == 2
+    assert all(r.tools.count("confirm_booking") == 1 for r in offered_confirm)
+    for request in model.requests:
+        assert "report_emergency" in request.tools
+        # The system instruction carries today's date for "tomorrow".
+        assert "Tuesday, December 8, 2026" in request.system_instruction
+
+
+async def test_a_window_taken_mid_call_is_offered_again_elsewhere(
+    business, calendar, store, model, tmp_path, rules, clock
+):
+    async with text_call(business, calendar) as c:
+        offered = await book_up_to_read_back(c, model)
+        wanted = first_option(offered)
+
+        # While this caller decides, two other callers book that window full.
+        other = SQLiteCalendarStore(store.path, rules, clock=clock)
+        for caller in ("other-1", "other-2"):
+            hold = other.hold(other.schedule.slot_for_key(wanted), caller)
+            other.confirm(hold.id, caller, details(name="Someone Else", phone="5550199999"))
+
+        model.next(
+            call("hold_slot", slot_id=wanted),
+            say("Sorry, that one was just taken. I have 10 to noon."),
+        )
+        turn = await c.say("Eight to ten, please.")
+        taken = result_of(turn.tool_calls[0])
+        assert taken["status"] == "taken"
+        assert wanted not in [o["slot_id"] for o in taken["options"]]
+        assert turn.node == "offer_slots"
+
+        model.next(call("hold_slot", slot_id=first_option), say("Let me read that back."))
+        turn = await c.say("Ten to noon is fine.")
+        assert turn.node == "read_back"
+        model.next(call("confirm_booking"), say("You're booked."))
+        await c.say("Yes.")
+
+    [mine] = store.find("5550142233")
+    assert mine.slot.key == "2026-12-09T10:00"
+    # The full window still has exactly its two technicians' worth of visits.
+    assert len(store.find("5550199999")) == 2
+
+
+async def find_existing(c: TextCall, model: ScriptedGemini):
+    model.next(call("manage_booking"), say("What number is it under?"))
+    turn = await c.say("I need to change my appointment.")
+    assert turn.node == "find_booking"
+    model.next(call("find_booking", phone="(555) 014-2233"), say("I see a visit for Dana."))
+    turn = await c.say("It's 555 014 2233.")
+    assert turn.node == "existing_booking"
+    return turn
+
+
+async def test_a_caller_reschedules(business, calendar, store, model):
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier-call")
+    original = store.confirm(hold.id, "earlier-call", details())
+
+    async with text_call(business, calendar) as c:
+        await find_existing(c, model)
+        model.next(
+            call("start_reschedule", confirmation_code=original.confirmation.lower()),
+            call("check_availability", date="2026-12-10"),
+            say("Thursday I have 8 to 10, 10 to noon, or noon to 2."),
+        )
+        turn = await c.say("Can you move it to Thursday?")
+        assert turn.node == "offer_slots"
+        offered = result_of(turn.tool_calls[-1])
+        assert all(o["slot_id"].startswith("2026-12-10") for o in offered["options"])
+
+        model.next(call("hold_slot", slot_id=first_option), say("Move it to Thursday 8 to 10?"))
+        turn = await c.say("The first one.")
+        assert turn.node == "confirm_reschedule"
+        model.next(call("confirm_reschedule"), say("Done, it's moved."))
+        turn = await c.say("Yes, please.")
+
+    moved = result_of(turn.tool_calls[0])
+    assert moved["status"] == "moved"
+    [appointment] = store.find("5550142233")
+    assert appointment.slot.key == "2026-12-10T08:00"
+    assert appointment.confirmation == moved["confirmation_code"] != original.confirmation
+    assert appointment.details == original.details
+
+
+async def test_a_caller_cancels_after_confirming(business, calendar, store, model):
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier-call")
+    original = store.confirm(hold.id, "earlier-call", details())
+
+    async with text_call(business, calendar) as c:
+        await find_existing(c, model)
+        model.next(
+            call("start_cancellation", confirmation_code=original.confirmation),
+            say("Just to confirm, cancel tomorrow 8 to 10?"),
+        )
+        turn = await c.say("I'd like to cancel it.")
+        assert turn.node == "confirm_cancellation"
+        # Nothing is cancelled until the caller says yes.
+        assert store.find("5550142233") == [original]
+
+        model.next(call("confirm_cancellation"), say("It's cancelled."))
+        turn = await c.say("Yes, cancel it.")
+
+    assert turn.node == "wrap_up"
+    assert store.find("5550142233") == []
+
+
+async def test_an_emergency_mid_booking_gets_the_urgent_callback(business, calendar, store, model):
+    async with text_call(business, calendar) as c:
+        offered = await book_up_to_read_back(c, model)
+        model.next(call("hold_slot", slot_id=first_option(offered)), say("Let me read that back."))
+        await c.say("Eight to ten.")
+
+        model.next(
+            call("report_emergency"),
+            say("Turn off the main water valve if you safely can. What's your number?"),
+        )
+        turn = await c.say("Wait, a pipe just burst and water is everywhere!")
+        assert turn.node == "emergency"
+        # The window this call was holding is handed back at once.
+        slot = store.schedule.slot_for_key("2026-12-09T08:00")
+        assert {o.slot: o.free for o in store.open_slots(slot.start.date(), 1)}[slot] == 2
+
+        model.next(
+            call("record_callback", name="Dana Whitfield", phone=PHONE, reason="burst pipe"),
+            say("The on-call technician will call you right back."),
+        )
+        turn = await c.say("555 014 2233, Dana Whitfield.")
+
+    assert turn.node == "wrap_up"
+    assert result_of(turn.tool_calls[0])["status"] == "recorded"
+    assert store.find("5550142233") == []
+
+
+def server_error() -> ServerError:
+    return ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}})
+
+
+async def test_a_failed_tool_calling_request_is_retried_on_the_fallback(
+    business, calendar, store, model
+):
+    # The resilience layer covers tool calls too: the main model's 503 on the
+    # request that should call start_booking is retried on the fallback.
+    async with text_call(business, calendar) as c:
+        model.next(
+            fail(server_error()),
+            call("start_booking", issue="clogged drain"),
+            say("Sure. Your name?"),
+        )
+        turn = await c.say("My drain is clogged.")
+
+    assert turn.node == "booking_contact"
+    assert [t.name for t in turn.tool_calls] == ["start_booking"]
+    assert [r.model for r in model.requests[:2]] == ["main-model", "fallback-model"]
