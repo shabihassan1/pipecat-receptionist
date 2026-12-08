@@ -174,6 +174,18 @@ async def test_the_read_back_contains_every_detail_to_check(flow, fm):
     assert "tomorrow, Wednesday the 9th, between 8 and 10 in the morning" in task
 
 
+async def test_the_code_is_handed_over_spelled_with_the_phonetic_alphabet(flow, fm, monkeypatch):
+    monkeypatch.setattr("receptionist.calendar.sqlite.new_code", lambda: "DNKE")
+    await ready_to_hold(flow, fm)
+    await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
+
+    result, node = await flow.confirm_booking({}, fm)
+
+    spelled = "D as in delta, N as in november, K as in kilo, E as in echo"
+    assert result["say_code"] == spelled
+    assert f"exactly like this: {spelled}." in node["task_messages"][0]["content"]
+
+
 async def test_a_lapsed_hold_is_taken_again_if_the_window_is_still_free(flow, fm, store, clock):
     await ready_to_hold(flow, fm)
     await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)

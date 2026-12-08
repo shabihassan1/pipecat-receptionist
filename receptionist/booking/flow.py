@@ -666,15 +666,23 @@ class BookingFlow:
             f"Booked {appointment.confirmation} for {window}. "
             "A confirmation text would be sent here (not in phase 1)."
         )
-        spelled = spell_code(appointment.confirmation)
         return {
             "status": "booked",
             "window": window,
             "confirmation_code": appointment.confirmation,
+            "say_code": spell_code(appointment.confirmation),
         }, self.wrap_up_node(
-            f"The visit is booked {window}. Tell the caller, and give the confirmation code "
-            f"spelled out: {spelled}. Say the technician calls about 30 minutes before arriving."
+            f"The visit is booked {window}. Tell the caller, then give the confirmation code "
+            f"{self._code_instruction(appointment.confirmation)} Say the technician calls "
+            "about 30 minutes before arriving."
         )
+
+    @staticmethod
+    def _code_instruction(code: str) -> str:
+        # Letters alone are easy to mishear on a call (B, D, E, P, T, V all
+        # sound alike), so the code is said with the phonetic alphabet. Models
+        # tend to shorten it to "D N K E" unless told exactly what to say.
+        return f"word for word, exactly like this: {spell_code(code)}."
 
     # --- Handlers: an existing booking --------------------------------------------
 
@@ -776,9 +784,10 @@ class BookingFlow:
             "status": "moved",
             "window": window,
             "confirmation_code": moved.confirmation,
+            "say_code": spell_code(moved.confirmation),
         }, self.wrap_up_node(
-            f"The visit is moved to {window}. Tell the caller, and give the new confirmation "
-            f"code spelled out: {spell_code(moved.confirmation)}."
+            f"The visit is moved to {window}. Tell the caller, then give the new confirmation "
+            f"code {self._code_instruction(moved.confirmation)}"
         )
 
     # --- Handlers: messages and emergencies ---------------------------------------
