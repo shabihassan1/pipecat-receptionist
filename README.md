@@ -35,6 +35,9 @@ You need [uv](https://docs.astral.sh/uv/) and a free Gemini API key.
 4. Open <http://localhost:7860/client>, allow the microphone, and click Connect.
    Riley greets you. Ask about hours, prices, the service area or emergencies.
 
+The default voice runs locally and needs no account. For a more natural-sounding
+call, switch to Cartesia (see [Voices](#voices)).
+
 To check the LLM and voice without a microphone, run one text turn headlessly:
 
 ```
@@ -62,7 +65,7 @@ flowchart LR
 | `bot.py` | Entry point. Builds the pipeline and runs it under Pipecat's dev runner. |
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
 | `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per swappable part. |
-| `receptionist/resilience.py` | Gemini LLM that retries on a fallback model and never ends in silence. |
+| `receptionist/resilience.py` | Gemini LLM that retries on a fallback model, sets a stalling model aside, and never ends in silence. |
 | `receptionist/business.py` | Loads and validates the business facts. |
 | `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy. |
 | `receptionist/prompts.py` | The system prompt, written for speech. |
@@ -126,47 +129,59 @@ LLM_PROVIDER=groq
 GROQ_API_KEY=your-groq-key
 ```
 
-**Switching the voice to Cartesia** (hosted, low latency) is the same. Pick a voice
-in the [Cartesia playground](https://play.cartesia.ai) and copy its id:
-
-```
-TTS_PROVIDER=cartesia
-CARTESIA_API_KEY=your-cartesia-key
-TTS_VOICE=your-voice-id
-```
-
 Adding a provider means adding one builder function to the table in
 `receptionist/services.py`.
 
+### Voices
+
+- **Cartesia, recommended for natural-sounding calls.** A hosted, streaming voice.
+  In test calls its first audio arrived about 0.15 s after the text. Create a free
+  account at [play.cartesia.ai](https://play.cartesia.ai), create an API key, pick a
+  voice in the playground and copy its id, then set:
+
+  ```
+  TTS_PROVIDER=cartesia
+  CARTESIA_API_KEY=your-cartesia-key
+  TTS_VOICE=your-voice-id
+  ```
+
+- **Piper, the default, needs no key.** It runs locally on the CPU, with no account
+  or quota. The default voice is `en_US-kristin-medium`, a US English female voice
+  trained on public-domain recordings. Any voice from
+  [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) works in
+  `TTS_VOICE`; check its model card for the training data's license.
+- **Gemini TTS** (`TTS_PROVIDER=gemini`) uses the same Google key, but its free tier
+  allows about 10 requests a day, and Pipecat sends one per sentence.
+
 ## Latency on free tiers
 
-These numbers come from a Windows laptop (8 cores) on 2026-12-07, using free-tier
-keys. They are a baseline, not a benchmark.
+These numbers come from a Windows laptop (8 cores) with free-tier keys, on
+2026-12-07 and 2026-12-08. They are a baseline, not a benchmark: free-tier Gemini
+changes a lot from one hour to the next.
 
-**LLM, time to first token** (headless smoke test, "What are your hours?"):
+**LLM.** On a good run Gemini is quick. In headless smoke tests on 2026-12-07,
+`gemini-3.6-flash` took a median 1.4 s to its first token (15 samples) and
+`gemini-3.5-flash-lite` 1.1 s (26 samples). The tail is the problem:
 
-| Model | Samples | Median | Range | Failures |
-|---|---|---|---|---|
-| `gemini-3.5-flash-lite` | 26 | 1.1 s | 0.7 to 17.9 s | 3 x 503 "high demand", 2 timeouts |
-| `gemini-3.6-flash` | 15 | 1.4 s | 0.9 to 2.0 s | none in this run |
+- 9 of those 26 flash-lite samples took longer than 3 s, and a few failed with 503
+  "high demand".
+- On the afternoon of 2026-12-08 (15:20 to 15:33 Pacific), 14 of 15
+  `gemini-3.6-flash` requests stalled past the 5 s timeout or returned 429, and
+  flash-lite failed on 10 of its 24 requests, mostly stalls. When both models
+  fail, the caller hears the apology about 10 s after they stop speaking.
 
-The median is fine for conversation. The tail is not: 9 of the 26 flash-lite
-samples took longer than 3 seconds. That is why `gemini-3.6-flash` is the default
-and flash-lite the fallback. Later the same day `gemini-3.6-flash` ran out of its
-free daily quota (429, `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), and
-every turn was answered by the fallback; about one flash-lite request in five took
-longer than the 5 s timeout. Pipecat doesn't retry a failed LLM request, so the bot
-does (see above).
+Pipecat doesn't retry a failed LLM request, so the bot does, and the cooldown keeps
+a stalling model from costing 5 s on every turn (see above). In one scripted call
+that afternoon, the main model stalled on the first turn; the next turns went
+straight to flash-lite, which answered in 0.8 to 1.5 s.
 
-**Text-to-speech, time to first audio:**
+**Text-to-speech, time to first audio** (in calls, 2026-12-08):
 
 | Provider | TTFB | Limit |
 |---|---|---|
-| Gemini `gemini-3.8-flash-lite-tts` | 0.7 to 0.9 s | Free tier: 3 requests a minute, 10 a day |
-| Piper `en_US-lessac-medium` (local CPU) | 0.05 to 0.55 s, median 0.17 s in calls | None |
-
-Pipecat sends Gemini TTS one request per sentence, so the free tier runs out after
-about three turns of conversation. That is why Piper is the default.
+| Cartesia `sonic-3.6` (hosted) | 0.12 to 0.33 s, median 0.15 s | Your Cartesia plan's credits |
+| Piper `en_US-kristin-medium` (local CPU) | 0.05 to 0.34 s, median 0.19 s | None |
+| Gemini `gemini-3.8-flash-lite-tts` | 0.7 to 0.9 s (2026-12-07) | Free tier: 3 requests a minute, 10 a day |
 
 **Piper voices** (the same three receptionist sentences, synthesized directly on the
 CPU, three rounds; 2026-12-08):
@@ -184,17 +199,18 @@ start, but its dataset's license is a research license, a poor default for a
 public project. The "high" voices are richer but take about 2 s to start each
 sentence on this CPU. Any Piper voice works with `TTS_VOICE`.
 
-**End to end**, measured with a scripted WebRTC caller against `uv run bot.py`:
-Gemini STT returned its final transcript 0.59 to 0.71 s after the caller stopped
-(median 0.66 s, 21 turns). In phase 0 the bot started its reply 2.6 to 5.8 s after
-the caller stopped speaking. With shorter replies, the lessac voice and the turn
-fixes, the last call took 1.8 to 2.6 s across four questions, a two-part answer
-stayed one turn, and the bot stopped talking 0.6 s after the caller talked over it.
-The LLM is still the largest and least predictable share of that time.
+**End to end**, measured with a scripted WebRTC caller against `uv run bot.py`.
+Gemini STT returned its final transcript 0.64 to 0.77 s after the caller stopped
+(median 0.71 s, 17 turns). When the LLM answered without a stall, the bot started
+replying 1.9 to 2.8 s after the caller stopped (8 turns in three calls, with Piper
+and with Cartesia). A stall on the first attempt adds the 5 s timeout. On
+2026-12-07 a two-part answer stayed one turn, and the bot stopped talking 0.6 s
+after the caller talked over it.
 
 The conclusion for now: free tiers are fine for building and testing the bot's
-logic, but not for natural real-time calls. The LLM, and now the voice, are
-swappable by config for that reason.
+logic, but not for dependable real-time calls. Cartesia fixes the voice. The LLM is
+the remaining weak point, and it is swappable by config: a paid Gemini key, or
+Groq (wired up, not yet measured here).
 
 ## Roadmap
 
@@ -215,6 +231,27 @@ uv run pytest
 uv run ruff check
 uv run ruff format --check
 ```
+
+## Third-party licenses
+
+The code in this repository is under the MIT license. It depends on software,
+models and services that have their own terms:
+
+- **Piper** (`piper-tts`), the local text-to-speech engine, is licensed under
+  GPL-3.0-or-later. `uv sync` installs it as a dependency; it is not included in
+  this repository. Anyone who distributes an application that bundles it must
+  comply with the GPL's terms. Pipecat also offers `PiperHttpTTSService`, which
+  talks to a separately running Piper server instead.
+- **Piper voice models** carry their own licenses. The default voice,
+  `en_US-kristin-medium`, is trained on LibriVox recordings, which are in the
+  public domain
+  ([model card](https://huggingface.co/rhasspy/piper-voices/blob/main/en/en_US/kristin/medium/MODEL_CARD)).
+  Other voices differ: the `lessac` voices, for example, are trained on data
+  under a research license.
+- **Pipecat** (`pipecat-ai`) is licensed under BSD-2-Clause. The other Python
+  dependencies, pinned in `uv.lock`, carry their own licenses.
+- **Hosted services** (Gemini, Cartesia, Groq) are used through your own API keys
+  and are subject to their providers' terms.
 
 ## License
 
