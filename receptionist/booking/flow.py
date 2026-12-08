@@ -228,8 +228,9 @@ class BookingFlow:
         if announce:
             return self._node(
                 "wrap_up",
-                f"You just told the caller: {announce} If they need anything else, use the "
-                "tools as in the rest of the call. If not, say a short goodbye.",
+                f"You just told the caller: {announce} Don't repeat it unless they ask. If "
+                "they need anything else, use the tools as in the rest of the call. If not, "
+                "say a short goodbye.",
                 self._menu(),
                 respond_immediately=False,
                 say=f"{announce} {ANYTHING_ELSE}",
