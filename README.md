@@ -571,8 +571,15 @@ broke. The table gets updated from those reports.
 Things to know:
 
 - **The retry, fallback and cooldown layer is Gemini-only for now.** With the other
-  LLMs, a failed or stalled request is handled as Pipecat handles it: there is no
-  second attempt and no spoken apology, so the caller can hear silence for that turn.
+  LLMs, a failed request gets no second attempt: Riley says the fixed apology, and
+  after a second failed turn in a row she hands the caller to a person (see
+  [When the LLM fails](#when-the-llm-fails)).
+- **Groq's free tier is for trying the bot, not for regular calls.** A booking call
+  is about 10 LLM requests and uses about 20,000 to 30,000 tokens, so the free
+  tier's daily limit on `openai/gpt-oss-120b` (200,000 tokens) covers roughly 7 or 8
+  calls a day. Within a call, the per-minute limit throttles requests, and the
+  caller waits in silence while the client retries (first words took 10 to 30 s on
+  several turns). For regular use, choose a paid Groq tier or another provider.
 - **`openai-compatible` covers any server with an OpenAI-style chat API**: OpenRouter
   (`https://openrouter.ai/api/v1`), Together, Fireworks, or a local Ollama
   (`http://localhost:11434/v1`) or vLLM server. Set `OPENAI_COMPATIBLE_BASE_URL` and
