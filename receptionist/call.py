@@ -26,7 +26,7 @@ from loguru import logger
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer
 from pipecat.flows import FlowManager, NodeEntered
 from pipecat.frames.frames import (
-    Frame,
+    ErrorFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TTSSpeakFrame,
@@ -40,7 +40,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.tts_service import TTSService
 from pipecat.transports.base_transport import BaseTransport
@@ -56,7 +56,7 @@ from receptionist.booking.flow import BookingFlow
 from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
 from receptionist.ending import CallEnd
-from receptionist.resilience import ResilientGoogleLLMService
+from receptionist.resilience import FALLBACK_APOLOGY, ResilientGoogleLLMService
 from receptionist.silence import SilenceWatch
 from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy, default_start_strategies
 
@@ -81,27 +81,6 @@ INTERRUPTED_BY_NOISE = (
 # Speech, a transcript or a pending end-of-turn decision keeps a turn open,
 # so this doesn't cut off a caller who is still talking.
 USER_TURN_STOP_TIMEOUT_SECS = 2.5
-
-
-class _ReplyWatch(FrameProcessor):
-    """Tells the flow whether the model's current reply has words in it.
-
-    Sits right after the LLM. A tool handler reads ``flow.model_spoke`` to
-    decide whether the model should speak again on its result; see
-    ``BookingFlow._stay``.
-    """
-
-    def __init__(self, flow: BookingFlow) -> None:
-        super().__init__()
-        self._flow = flow
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        await super().process_frame(frame, direction)
-        if isinstance(frame, LLMFullResponseStartFrame):
-            self._flow.model_spoke = False
-        elif isinstance(frame, LLMTextFrame) and frame.text.strip():
-            self._flow.model_spoke = True
-        await self.push_frame(frame, direction)
 
 
 @dataclass
@@ -181,8 +160,7 @@ def build_call(
     )
     user_aggregator, assistant_aggregator = aggregators
 
-    watch = _ReplyWatch(flow)
-    processors = [transport_input, stt, user_aggregator, llm, watch, *(after_llm or []), tts]
+    processors = [transport_input, stt, user_aggregator, llm, *(after_llm or []), tts]
     processors += [transport_output, *(after_output or [])]
     pipeline = Pipeline([p for p in processors if p is not None] + [assistant_aggregator])
     worker = PipelineWorker(
@@ -203,6 +181,16 @@ def build_call(
         global_functions=flow.global_functions(),
     )
 
+    @llm.event_handler("on_before_push_frame")
+    async def note_reply_words(llm, frame):
+        # Whether the model's current reply has words in it, for the tool
+        # handlers (see BookingFlow._stay). This event runs inside the LLM's
+        # own push, so the flag is set before any tool call of the reply runs.
+        if isinstance(frame, LLMFullResponseStartFrame):
+            flow.model_spoke = False
+        elif isinstance(frame, LLMTextFrame) and frame.text.strip():
+            flow.model_spoke = True
+
     silence = SilenceWatch(rules.silence, worker, call_end)
     silence.attach(user_aggregator)
 
@@ -219,23 +207,43 @@ def build_call(
         detail_pauses.pause_secs = rules.detail_pause_secs if collects_details else 0.0
         logger.debug(f"Node {entered.node}: end-of-turn pause {detail_pauses.pause_secs}s")
 
+    async def hand_over():
+        node = await flow.transfer(flow_manager, "the AI receptionist kept failing")
+        await flow_manager.set_node_from_config(node)
+
     if isinstance(llm, ResilientGoogleLLMService):
 
         async def before_apology() -> bool:
             if not flow.note_failure("every model attempt failed"):
                 return True
-
             # Hand over to a person instead of apologizing again. The node is
             # set from a task: setting it here, inside the LLM's own request,
             # would wait for frames that can't pass the LLM until it returns.
-            async def hand_over():
-                node = await flow.transfer(flow_manager, "the AI receptionist kept failing")
-                await flow_manager.set_node_from_config(node)
-
             llm.create_task(hand_over(), "hand_over")
             return False
 
         llm.before_apology = before_apology
+    else:
+
+        @worker.event_handler("on_pipeline_error")
+        async def on_llm_error(worker, frame: ErrorFrame):
+            """Every other provider: never leave the caller in silence.
+
+            Pipecat's LLM services report a failed request (a 429, a server
+            error, a timeout) as an ErrorFrame and say nothing. With no
+            speech, the silence timer doesn't start either, so the caller
+            would wait until they spoke again. If the reply had said nothing
+            yet, Riley says the same fixed apology as the Gemini layer, or on
+            the second failed turn in a row hands over to a person. There is
+            no retry or fallback model here; see the README.
+            """
+            if frame.processor is not llm or call_end.ending or flow.model_spoke:
+                return
+            logger.warning(f"The LLM request failed: {frame.error}")
+            if flow.note_failure("the LLM request failed"):
+                llm.create_task(hand_over(), "hand_over")
+            else:
+                await worker.queue_frame(TTSSpeakFrame(FALLBACK_APOLOGY))
 
     return Call(
         business=business,

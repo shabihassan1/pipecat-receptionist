@@ -370,3 +370,26 @@ async def test_a_spoken_reschedule_says_each_fixed_line_once(business, calendar,
     assert len(said) == len(set(said)), said
     [moved] = store.find("5550142233")
     assert moved.slot.key == "2026-12-11T08:00"
+
+
+async def test_without_the_gemini_layer_a_failed_request_still_gets_an_answer(
+    business, calendar, model
+):
+    # Groq, OpenAI, Anthropic: Pipecat reports a failed request and says
+    # nothing, and with no speech the silence timer wouldn't start either.
+    transfer = business.calls.transfer
+    still_there = business.calls.silence.still_there
+    async with VoiceCall(business, calendar, scripted_llm(resilient=False)) as c:
+        await c.wait_for_quiet()
+        model.next(fail(server_error()))
+        await c.speak("Do you fix water heaters?")
+        await c.wait_until(lambda: FALLBACK_APOLOGY in c.heard())
+        # The apology is speech, so the silence is timed again after it.
+        await c.wait_until(lambda: still_there in c.said())
+        await c.wait_for_quiet()
+        model.next(fail(server_error()))
+        await c.speak("Do you fix water heaters?")
+        await c.wait_until(lambda: c.ended)
+
+    assert c.heard().count(FALLBACK_APOLOGY) == 1
+    assert c.said()[-2:] == [transfer.hold_message, transfer.demo_message]

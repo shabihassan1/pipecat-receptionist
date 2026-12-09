@@ -175,7 +175,7 @@ class BookingFlow:
         self.failed_turns = 0
         self._this_turn_failed = False
         # Whether the model's current reply had words in it, besides its tool
-        # calls. Set by call.py, which watches the LLM's output; see _stay.
+        # calls. Set by call.py as the LLM pushes them; see _stay.
         self.model_spoke = False
 
     # --- Shared helpers ------------------------------------------------------
@@ -968,9 +968,6 @@ class BookingFlow:
         Pipecat doesn't restart it on a result that runs no reply
         (https://github.com/pipecat-ai/pipecat/issues/7128).
         """
-        # The model's words are noted by a processor after the LLM, which runs
-        # in its own task; let it catch up before reading the flag.
-        await asyncio.sleep(0)
         return result, (NO_RESPONSE if self.model_spoke else None)
 
     def _still_needed(self, saved: dict[str, str], needed: tuple[str, ...]) -> Result:

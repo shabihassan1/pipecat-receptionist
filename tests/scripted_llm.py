@@ -146,8 +146,19 @@ class ScriptedGemini:
         return self
 
 
-def scripted_llm(fallback_model: str | None = "fallback-model") -> ResilientGoogleLLMService:
-    """The bot's real Gemini service, with no network behind it once a script is installed."""
+def scripted_llm(
+    fallback_model: str | None = "fallback-model", *, resilient: bool = True
+) -> GoogleLLMService:
+    """The bot's real Gemini service, with no network behind it once a script is installed.
+
+    ``resilient=False`` gives Pipecat's plain ``GoogleLLMService``, which like
+    the other providers' services reports a failed request and says nothing.
+    """
+    if not resilient:
+        return GoogleLLMService(
+            api_key="test-key",
+            settings=GoogleLLMService.Settings(model="main-model", system_instruction=""),
+        )
     return ResilientGoogleLLMService(
         api_key="test-key",
         fallback_model=fallback_model,
