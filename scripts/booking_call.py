@@ -3,6 +3,9 @@
     uv run scripts/booking_call.py                        # a new booking, scripted caller
     uv run scripts/booking_call.py --scenario reschedule  # move a booking (one is made first)
     uv run scripts/booking_call.py --scenario cancel
+    uv run scripts/booking_call.py --scenario wrong-code  # three wrong codes, then a message
+    uv run scripts/booking_call.py --scenario transfer    # ask for a person
+    uv run scripts/booking_call.py --scenario emergency
     uv run scripts/booking_call.py --interactive          # you type the caller's lines
     uv run scripts/booking_call.py --tts cartesia         # also time the first audio
 
@@ -32,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dotenv import load_dotenv
 from loguru import logger
 
+from receptionist.booking.speech import spell_code
 from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar, Details, SQLiteCalendarStore
 from receptionist.config import (
@@ -62,10 +66,12 @@ SCENARIOS = {
         "Yes, that's all correct.",
         "No, that's everything. Thanks!",
     ],
+    # "{code}" is the seeded booking's code, said the way a caller reads it.
     "reschedule": [
         "Hi, I need to move my appointment.",
         "555 014 2233.",
-        "Yes, that's me. Could we do Friday instead?",
+        "It's {code}.",
+        "Could we do Friday instead?",
         "The first one, please.",
         "Yes, please move it.",
         "No, that's all. Thank you.",
@@ -73,9 +79,25 @@ SCENARIOS = {
     "cancel": [
         "Hi, I need to cancel my appointment.",
         "555 014 2233.",
-        "Yes, that's the one. Please cancel it.",
+        "Sure, it's {code}.",
+        "Please cancel it.",
         "Yes, I'm sure.",
         "No, that's all. Thanks.",
+    ],
+    "wrong-code": [
+        "Hi, I need to cancel my appointment.",
+        "555 014 2233.",
+        "It's K as in kilo, 7, P as in papa, 3.",
+        "Sorry, maybe K, 7, P, 4?",
+        "Then it's K, 4, P, 7.",
+        "Dana Whitfield, 555 014 2233. I want to cancel my visit.",
+    ],
+    "transfer": [
+        "Hi, how much is a drain cleaning?",
+        "Can I talk to a real person, please?",
+    ],
+    "emergency": [
+        "Help, a pipe burst in my basement and I can't shut it off!",
     ],
 }
 
@@ -122,13 +144,14 @@ def summarize(turns: list[Turn]) -> None:
             )
 
 
-def seed_booking(store: SQLiteCalendarStore) -> None:
+def seed_booking(store: SQLiteCalendarStore) -> str:
     """For reschedule and cancel: book the caller into the first open window tomorrow."""
     tomorrow = store.schedule.today(store.now()) + timedelta(days=1)
     open_slots = store.open_slots(tomorrow, 7)
     hold = store.hold(open_slots[0].slot, "earlier-call")
     appointment = store.confirm(hold.id, "earlier-call", CALLER)
     print(f"Seeded booking {appointment.confirmation} at {appointment.slot.key}")
+    return appointment.confirmation
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -140,8 +163,9 @@ async def run(args: argparse.Namespace) -> int:
     business = load_business(settings.business_file)
     db = Path(args.db) if args.db else Path(tempfile.mkdtemp()) / "calendar.db"
     store = SQLiteCalendarStore(db, business.booking)
-    if args.scenario in ("reschedule", "cancel"):
-        seed_booking(store)
+    code = ""
+    if args.scenario in ("reschedule", "cancel", "wrong-code"):
+        code = seed_booking(store)
     calendar = AsyncCalendar(store)
 
     llm = build_llm(settings, build_system_prompt(business, calendar.now()))
@@ -153,10 +177,13 @@ async def run(args: argparse.Namespace) -> int:
         lines = SCENARIOS[args.scenario] if not args.interactive else None
         number = 0
         while True:
+            if call.ended:
+                print("\n(Riley ended the call)")
+                break
             if lines is not None:
                 if number >= len(lines):
                     break
-                text = lines[number]
+                text = lines[number].replace("{code}", spell_code(code))
             else:
                 text = await asyncio.to_thread(input, "\nYou (empty line ends the call): ")
                 if not text.strip():

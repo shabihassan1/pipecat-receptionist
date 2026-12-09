@@ -328,3 +328,45 @@ async def test_a_late_transcript_with_words_still_reaches_riley(business, calend
         await c.wait_until(lambda: "Yes, we do." in c.said())
 
     assert model.requests[-1].messages[-1]["content"] == "Do you serve Millbrook?"
+
+
+async def test_a_spoken_reschedule_says_each_fixed_line_once(business, calendar, model, store):
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
+    code = store.confirm(hold.id, "earlier", details()).confirmation
+
+    async def turn(text: str, *steps, until: str) -> None:
+        await c.wait_for_quiet()
+        model.next(*steps)
+        await c.speak(text)
+        await c.wait_until_saying(until)
+
+    async with voice_call(business, calendar) as c:
+        await turn(
+            "I need to move my visit.",
+            call("manage_booking"),
+            say("What number?"),
+            until="What number?",
+        )
+        await turn(
+            "555 014 2233.", call("find_booking", phone="5550142233"), until="I found a visit"
+        )
+        await turn(f"It's {code}.", call("verify_code", code=code), until="Thanks, that matches.")
+        await turn(
+            "Friday, please.",
+            call("start_reschedule"),
+            call("check_availability", date="2026-12-11"),
+            say("Friday I have 8 to 10."),
+            until="Friday I have",
+        )
+        await turn(
+            "Yes, 8 to 10.",
+            call("hold_slot", slot_id=lambda r: r["options"][0]["slot_id"]),
+            until="Just to confirm",
+        )
+        await turn("Yes.", call("confirm_reschedule"), until="Done.")
+        await c.wait_for_quiet()
+
+    said = c.said()
+    assert len(said) == len(set(said)), said
+    [moved] = store.find("5550142233")
+    assert moved.slot.key == "2026-12-11T08:00"
