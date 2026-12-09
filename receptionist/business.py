@@ -89,6 +89,57 @@ class BookingRules:
 
 
 @dataclass(frozen=True)
+class SilenceRules:
+    """What Riley does when the caller says nothing.
+
+    After ``ask_after_secs`` of quiet once Riley has finished speaking, she
+    asks ``still_there``. She asks up to ``times`` times in a row, then says
+    ``goodbye`` and hangs up. Any words from the caller start the count over.
+    """
+
+    ask_after_secs: float = 8.0
+    times: int = 2
+    still_there: str = "Are you still there?"
+    goodbye: str = "I haven't heard anything, so I'll end the call now. Please call back any time."
+
+
+@dataclass(frozen=True)
+class TransferRules:
+    """Handing the caller to a person.
+
+    ``number`` is who a phone line would dial (phase 3). In the browser demo
+    there is nobody to connect to, so after ``hold_message`` Riley says
+    ``demo_message`` and ends the call. ``after_failed_turns`` caller turns in a
+    row that Riley couldn't handle send the caller to a person too; 0 turns
+    that off.
+    """
+
+    number: str
+    hold_message: str = "Please hold while I connect you to our on-call team."
+    demo_message: str = (
+        "In this demo the transfer ends here. On a phone line, this connects you to the "
+        "on-call plumber."
+    )
+    after_failed_turns: int = 2
+
+
+@dataclass(frozen=True)
+class CallHandling:
+    """How Riley handles a real call: silence, transfers, checks and pauses."""
+
+    transfer: TransferRules
+    silence: SilenceRules = field(default_factory=SilenceRules)
+    # Said when the caller has nothing else and Riley ends the call.
+    goodbye: str = "Thanks for calling. Goodbye!"
+    # Wrong confirmation codes allowed before Riley stops asking and offers a message.
+    code_attempts: int = 3
+    # While the caller gives a phone number, an address or a code, how long a
+    # pause has to last before Riley takes the turn as finished. People pause
+    # between groups of digits; elsewhere the usual end-of-turn detection runs.
+    detail_pause_secs: float = 1.5
+
+
+@dataclass(frozen=True)
 class Business:
     name: str
     receptionist_name: str
@@ -100,6 +151,7 @@ class Business:
     services: list[Service]
     emergency: EmergencyPolicy
     booking: BookingRules
+    calls: CallHandling
     website: str = ""
     pricing_notes: list[str] = field(default_factory=list)
     policies: list[str] = field(default_factory=list)
@@ -136,7 +188,74 @@ def _parse(raw: dict[str, Any]) -> Business:
         pricing_notes=list(raw.get("pricing_notes", [])),
         emergency=EmergencyPolicy(**raw["emergency"]),
         booking=parse_booking_rules(raw["booking"]),
+        calls=parse_call_handling(raw["call_handling"]),
         policies=list(raw.get("policies", [])),
+    )
+
+
+def _words(raw: dict[str, Any], key: str, default: str, where: str) -> str:
+    value = raw.get(key, default)
+    if not isinstance(value, str) or not value.strip():
+        raise BusinessFileError(f"{where}.{key} must be some words to say, not {value!r}.")
+    return " ".join(value.split())
+
+
+def _number(raw: dict[str, Any], key: str, default: float, where: str, *, whole=False) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise BusinessFileError(f"{where}.{key} must be a number of zero or more, not {value!r}.")
+    if whole and value != int(value):
+        raise BusinessFileError(f"{where}.{key} must be a whole number, not {value!r}.")
+    return value
+
+
+def parse_call_handling(raw: Any) -> CallHandling:
+    """Validate the ``call_handling`` section of the business file."""
+    if not isinstance(raw, dict):
+        raise BusinessFileError("call_handling must be a mapping.")
+    silence_raw = raw.get("silence", {})
+    transfer_raw = raw.get("transfer")
+    if not isinstance(silence_raw, dict):
+        raise BusinessFileError("call_handling.silence must be a mapping.")
+    if not isinstance(transfer_raw, dict) or not str(transfer_raw.get("number", "")).strip():
+        raise BusinessFileError(
+            "call_handling.transfer needs a number: the on-call line a transfer goes to."
+        )
+
+    s, t = SilenceRules(), TransferRules(number="")
+    where = "call_handling.silence"
+    silence = SilenceRules(
+        ask_after_secs=_number(silence_raw, "ask_after_secs", s.ask_after_secs, where),
+        times=int(_number(silence_raw, "times", s.times, where, whole=True)),
+        still_there=_words(silence_raw, "still_there", s.still_there, where),
+        goodbye=_words(silence_raw, "goodbye", s.goodbye, where),
+    )
+    if silence.ask_after_secs and silence.ask_after_secs < 2:
+        # Shorter than a breath: Riley would nag a caller who is thinking.
+        raise BusinessFileError(f"{where}.ask_after_secs must be 0 (off) or at least 2.")
+    where = "call_handling.transfer"
+    transfer = TransferRules(
+        number=str(transfer_raw["number"]).strip(),
+        hold_message=_words(transfer_raw, "hold_message", t.hold_message, where),
+        demo_message=_words(transfer_raw, "demo_message", t.demo_message, where),
+        after_failed_turns=int(
+            _number(transfer_raw, "after_failed_turns", t.after_failed_turns, where, whole=True)
+        ),
+    )
+    c = CallHandling(transfer=transfer)
+    attempts = int(_number(raw, "code_attempts", c.code_attempts, "call_handling", whole=True))
+    if attempts < 1:
+        raise BusinessFileError("call_handling.code_attempts must be at least 1.")
+    pause = _number(raw, "detail_pause_secs", c.detail_pause_secs, "call_handling")
+    if pause > 4:
+        # Past this the caller hears nothing for so long that they repeat themselves.
+        raise BusinessFileError("call_handling.detail_pause_secs must be 4 or less.")
+    return CallHandling(
+        transfer=transfer,
+        silence=silence,
+        goodbye=_words(raw, "goodbye", c.goodbye, "call_handling"),
+        code_attempts=attempts,
+        detail_pause_secs=pause,
     )
 
 
