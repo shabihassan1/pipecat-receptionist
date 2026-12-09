@@ -43,7 +43,6 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
-from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy, VADUserTurnStartStrategy
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.workers.runner import WorkerRunner
 
@@ -175,7 +174,6 @@ class VoiceCall:
             transport_output=RealTimeOutput(),
             after_llm=[_TapBeforeTTS(self.recorder)],
             after_output=[self.recorder],
-            start_strategies=[VADUserTurnStartStrategy(), TranscriptionUserTurnStartStrategy()],
             stop_strategies=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.1)],
             # A turn with no transcript (a cough) ends after this long.
             user_turn_stop_timeout=0.5,
@@ -246,6 +244,10 @@ class VoiceCall:
                 VADUserStoppedSpeakingFrame(stop_secs=0.2),
             ]
         )
+
+    async def late_transcript(self, frame: Frame) -> None:
+        """A transcript frame arriving on its own, after the turn it belongs to."""
+        await self.call.worker.queue_frame(frame)
 
     async def noise(self, secs: float = 0.2) -> None:
         """A cough: voice activity, and no words."""

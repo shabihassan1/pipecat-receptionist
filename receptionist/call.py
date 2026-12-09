@@ -53,7 +53,7 @@ from receptionist.calendar import AsyncCalendar
 from receptionist.ending import CallEnd
 from receptionist.resilience import ResilientGoogleLLMService
 from receptionist.silence import SilenceWatch
-from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy
+from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy, default_start_strategies
 
 # What the LLM is told when a sound with no words (a cough, a door, a word the
 # speech-to-text couldn't make out) cut Riley off. Pipecat's own default asks
@@ -68,6 +68,14 @@ INTERRUPTED_BY_NOISE = (
     "your question if you had one. If the instructions quote words you just said to the "
     "caller, say those words again exactly. Don't mention the noise."
 )
+
+
+# How long a caller turn with no words in it stays open before Pipecat ends
+# it (its user_turn_stop_timeout, 5 s by default). A cough opens such a turn,
+# and so can a stray transcript; the noise recovery only runs once it ends.
+# Speech, a transcript or a pending end-of-turn decision keeps a turn open,
+# so this doesn't cut off a caller who is still talking.
+USER_TURN_STOP_TIMEOUT_SECS = 2.5
 
 
 @dataclass
@@ -109,7 +117,7 @@ def build_call(
     vad_analyzer: VADAnalyzer | None = None,
     start_strategies: list[BaseUserTurnStartStrategy] | None = None,
     stop_strategies: list[BaseUserTurnStopStrategy] | None = None,
-    user_turn_stop_timeout: float = 5.0,
+    user_turn_stop_timeout: float = USER_TURN_STOP_TIMEOUT_SECS,
     observers: list[BaseObserver] | None = None,
     pipeline_idle_timeout_secs: float | None = None,
     enable_rtvi: bool = True,
@@ -120,7 +128,8 @@ def build_call(
 
     ``stop_strategies`` defaults to Pipecat's own (Smart Turn); the strategy
     that waits out pauses in details is always added. ``start_strategies``
-    defaults to Pipecat's (VAD, plus a transcript when VAD missed the speech).
+    defaults to VAD, plus a final transcript with words when VAD missed the
+    speech (see ``WordsUserTurnStartStrategy``).
     ``after_llm`` and ``after_output`` let the test harnesses watch what the
     LLM produces and what the caller hears.
     """
@@ -135,7 +144,7 @@ def build_call(
         user_params=LLMUserAggregatorParams(
             vad_analyzer=vad_analyzer,
             user_turn_strategies=UserTurnStrategies(
-                start=start_strategies,
+                start=start_strategies or default_start_strategies(),
                 stop=[*(stop_strategies or default_user_turn_stop_strategies()), detail_pauses],
             ),
             user_turn_stop_timeout=user_turn_stop_timeout,
@@ -174,6 +183,7 @@ def build_call(
     async def on_user_turn_stopped(aggregator, strategy, message):
         # A caller turn with words in it: the flow counts failed turns per turn.
         if message.content:
+            logger.debug(f"Caller said: {message.content!r}")
             flow.caller_turn()
 
     @flow_manager.event_handler("on_node_entered")

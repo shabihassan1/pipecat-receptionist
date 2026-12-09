@@ -12,6 +12,7 @@ import asyncio
 
 import pytest
 from google.genai.errors import ServerError
+from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
 from scripted_llm import ScriptedGemini, call, fail, say, scripted_llm, slowly
 from support import details
 from voice_harness import VoiceCall, quick_silence
@@ -296,3 +297,34 @@ async def test_elsewhere_a_pause_still_ends_the_turn_quickly(business, calendar,
 
     # In triage the same pauses end the turn each time, as before.
     assert len(model.requests) == 3
+
+
+async def test_a_stray_transcript_with_no_words_doesnt_interrupt_riley(business, calendar, model):
+    # Seen live (issue 7306): a late transcript segment started a new turn,
+    # cancelled Riley's reply, and with no words in it, held the turn open for
+    # the whole stop timeout.
+    long_reply = " ".join(["We are open on weekdays from seven to six."] * 4)
+    async with voice_call(business, calendar) as c:
+        await c.wait_for_quiet()
+        model.next(say(long_reply))
+        await c.speak("When are you open?")
+        await c.wait_until_saying("We are open")
+        interruptions = len([e for e in c.events if e.kind == "interrupted"])
+        await c.late_transcript(InterimTranscriptionFrame("please", "caller", ""))
+        await c.late_transcript(TranscriptionFrame("  ", "caller", "", finalized=True))
+        await c.wait_for_quiet()
+
+    assert len([e for e in c.events if e.kind == "interrupted"]) == interruptions
+    assert c.said().count("We are open on weekdays from seven to six.") == 4
+    assert model.exhausted and len(model.requests) == 1
+
+
+async def test_a_late_transcript_with_words_still_reaches_riley(business, calendar, model):
+    # Speech VAD missed still starts a turn, as with Pipecat's default.
+    async with voice_call(business, calendar) as c:
+        await c.wait_for_quiet()
+        model.next(say("Yes, we do."))
+        await c.late_transcript(TranscriptionFrame("Do you serve Millbrook?", "caller", ""))
+        await c.wait_until(lambda: "Yes, we do." in c.said())
+
+    assert model.requests[-1].messages[-1]["content"] == "Do you serve Millbrook?"

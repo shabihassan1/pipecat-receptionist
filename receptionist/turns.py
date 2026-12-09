@@ -30,11 +30,56 @@ from __future__ import annotations
 
 import asyncio
 
-from pipecat.frames.frames import Frame, VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame
+from pipecat.frames.frames import (
+    Frame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.turns.user_start import (
+    BaseUserTurnStartStrategy,
+    TranscriptionUserTurnStartStrategy,
+    VADUserTurnStartStrategy,
+)
 from pipecat.turns.user_stop import BaseUserTurnStopStrategy
 
 # The node metadata key that asks for longer pauses in that step.
 DETAIL_STEP = "collects_details"
+
+
+class WordsUserTurnStartStrategy(TranscriptionUserTurnStartStrategy):
+    """Starts a turn on a final transcript with words in it, when VAD missed the speech.
+
+    WORKAROUND for Pipecat 1.18. Pipecat's default start strategies are VAD,
+    plus ``TranscriptionUserTurnStartStrategy`` as a fallback for speech VAD
+    missed. That fallback starts a turn on any transcript frame, interim or
+    final, even one with no text, and the start interrupts whatever the bot
+    is doing.
+
+    Gemini's speech-to-text sends a phrase as several finals, and the last
+    can arrive just after the turn ended
+    (https://github.com/pipecat-ai/pipecat/issues/7306). In a live call here,
+    a segment arriving 70 ms after "Hi, can I talk to a real person?" started a
+    second turn that cancelled the reply. No words reached that turn, so it
+    stayed open until the 5 s stop timeout and then ran the noise recovery:
+    seven seconds before Riley answered.
+
+    A late final with words still starts a turn here (its words are then
+    added to what the caller said, as before); one without words, or an
+    interim, no longer does. VAD still starts every turn it hears.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(use_interim=False)
+
+    async def process_frame(self, frame: Frame) -> None:
+        if isinstance(frame, TranscriptionFrame) and frame.text.strip():
+            await self.report_user_turn_started()
+
+
+def default_start_strategies() -> list[BaseUserTurnStartStrategy]:
+    """VAD first, then a final transcript with words for speech VAD missed."""
+    return [VADUserTurnStartStrategy(), WordsUserTurnStartStrategy()]
 
 
 class DetailPauseStopStrategy(BaseUserTurnStopStrategy):
