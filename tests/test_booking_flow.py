@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 from google.genai.errors import ServerError
-from scripted_llm import ScriptedGemini, call, fail, say, scripted_llm
+from scripted_llm import ScriptedGemini, call, call_saying, fail, say, scripted_llm
 from support import details
 
 from receptionist.booking.speech import spell_code
@@ -366,3 +366,35 @@ async def test_a_placeholder_in_what_the_caller_says_never_becomes_state(busines
     booking = c.state["booking"]
     assert "5550142233" not in booking["name"] and "{" not in booking["name"]
     assert booking["address"] == "12 Alder Way  mode"
+
+
+async def test_a_reply_that_asks_and_saves_asks_only_once(business, calendar, model):
+    # Seen live: the model asked "And your phone number?" while saving just
+    # the name, and then asked again on the tool's result.
+    async with text_call(business, calendar) as c:
+        model.next(call("start_booking", issue="leak"), say("Sure. Your name?"))
+        await c.say("My faucet is leaking.")
+
+        model.next(
+            call_saying(
+                "Thanks, Dana. And your phone number?",
+                "record_contact_details",
+                name="Dana Whitfield",
+                phone="",
+                address="",
+            )
+        )
+        turn = await c.say("Dana Whitfield.")
+
+        assert turn.node == "booking_contact"
+        assert turn.llm_requests == 1
+        assert turn.reply == "Thanks, Dana. And your phone number?"
+        assert result_of(turn.tool_calls[0])["still_needed"] == ["phone", "address"]
+
+        # A reply that only saves gets to ask the next question on the result.
+        model.next(call("record_contact_details", phone=PHONE), say("And the address?"))
+        turn = await c.say("555 014 2233.")
+
+        assert turn.llm_requests == 2
+        assert turn.reply == "And the address?"
+        assert model.exhausted

@@ -56,7 +56,8 @@ def test_prompt_never_lets_the_model_claim_a_booking_on_its_own(prompt):
     lowered = " ".join(prompt.lower().split())
     assert "never say a visit is booked, moved or cancelled unless a tool result says so" in lowered
     assert "never make up a time" in lowered
-    assert "read phone numbers back digit by digit" in lowered
+    assert "read a phone number back only once a tool has accepted all of it" in lowered
+    assert "don't ask the caller anything in that same reply" in lowered
     assert "spell confirmation codes" in lowered
     assert "never guess or offer one" in lowered
     assert "call transfer_to_human" in lowered

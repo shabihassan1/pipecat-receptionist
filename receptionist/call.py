@@ -25,7 +25,12 @@ from dataclasses import dataclass
 from loguru import logger
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer
 from pipecat.flows import FlowManager, NodeEntered
-from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.frames.frames import (
+    Frame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSSpeakFrame,
+)
 from pipecat.observers.base_observer import BaseObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -35,7 +40,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.tts_service import TTSService
 from pipecat.transports.base_transport import BaseTransport
@@ -76,6 +81,27 @@ INTERRUPTED_BY_NOISE = (
 # Speech, a transcript or a pending end-of-turn decision keeps a turn open,
 # so this doesn't cut off a caller who is still talking.
 USER_TURN_STOP_TIMEOUT_SECS = 2.5
+
+
+class _ReplyWatch(FrameProcessor):
+    """Tells the flow whether the model's current reply has words in it.
+
+    Sits right after the LLM. A tool handler reads ``flow.model_spoke`` to
+    decide whether the model should speak again on its result; see
+    ``BookingFlow._stay``.
+    """
+
+    def __init__(self, flow: BookingFlow) -> None:
+        super().__init__()
+        self._flow = flow
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMFullResponseStartFrame):
+            self._flow.model_spoke = False
+        elif isinstance(frame, LLMTextFrame) and frame.text.strip():
+            self._flow.model_spoke = True
+        await self.push_frame(frame, direction)
 
 
 @dataclass
@@ -155,7 +181,8 @@ def build_call(
     )
     user_aggregator, assistant_aggregator = aggregators
 
-    processors = [transport_input, stt, user_aggregator, llm, *(after_llm or []), tts]
+    watch = _ReplyWatch(flow)
+    processors = [transport_input, stt, user_aggregator, llm, watch, *(after_llm or []), tts]
     processors += [transport_output, *(after_output or [])]
     pipeline = Pipeline([p for p in processors if p is not None] + [assistant_aggregator])
     worker = PipelineWorker(

@@ -40,7 +40,7 @@ from datetime import date, datetime
 from typing import Any
 
 from loguru import logger
-from pipecat.flows import FlowArgs, FlowManager, FlowsFunctionSchema, NodeConfig
+from pipecat.flows import NO_RESPONSE, FlowArgs, FlowManager, FlowsFunctionSchema, NodeConfig
 
 from receptionist.booking.speech import (
     needs_spelling,
@@ -88,6 +88,9 @@ NO_CODE = (
     "No problem. I can't change a visit without its code, but I can take a message, and "
     "the office will call you back. What's your name?"
 )
+
+# _phone's answer when the caller hasn't finished saying the number.
+INCOMPLETE = "incomplete"
 
 Result = dict[str, Any]
 Handler = Callable[[FlowArgs, FlowManager], Awaitable[tuple[Result, NodeConfig | None]]]
@@ -171,6 +174,9 @@ class BookingFlow:
         # Caller turns in a row that Riley couldn't handle; see "Failures" below.
         self.failed_turns = 0
         self._this_turn_failed = False
+        # Whether the model's current reply had words in it, besides its tool
+        # calls. Set by call.py, which watches the LLM's output; see _stay.
+        self.model_spoke = False
 
     # --- Shared helpers ------------------------------------------------------
 
@@ -416,22 +422,26 @@ class BookingFlow:
         return self._node(
             "booking_contact",
             "Get the caller's full name, best phone number, and the address of the visit, "
-            "asking for one at a time. Then call record_contact_details. If it reports a "
-            "problem with a detail, ask for that detail again.",
+            "asking for one at a time. Each time the caller gives one or more of them, call "
+            "record_contact_details with what they gave; it tells you what is still needed. "
+            "If it reports a problem with a detail, ask for that detail again. Never read a "
+            "phone number back until record_contact_details has accepted all of it.",
             [
                 self._tool(
                     "record_contact_details",
                     "Record who the visit is for and where.",
                     self.record_contact_details,
                     {
-                        "name": {"type": "string", "description": "Full name."},
-                        "phone": {"type": "string", "description": "Phone number, all digits."},
+                        "name": {"type": "string", "description": "Full name, if given."},
+                        "phone": {
+                            "type": "string",
+                            "description": "Phone number digits, if given, even if only part.",
+                        },
                         "address": {
                             "type": "string",
-                            "description": "Street address and town of the visit.",
+                            "description": "Street address and town of the visit, if given.",
                         },
                     },
-                    ["name", "phone", "address"],
                 )
             ],
             details=True,
@@ -652,8 +662,10 @@ class BookingFlow:
     def callback_node(self, said: str | None = None) -> NodeConfig:
         """Take a message for a callback. ``said`` opens it with fixed words."""
         task = (
-            "Take a message: get the caller's name, phone number, address or town, and "
-            "what it is about, one at a time. Then call record_callback."
+            "Take a message: get the caller's name, phone number, and what it is about, one "
+            "at a time, and their address or town if it matters. Each time the caller gives "
+            "one or more of them, call record_callback with what they gave; it tells you "
+            "what is still needed. Never read a phone number back until it is accepted."
         )
         functions = [
             self._tool(
@@ -661,12 +673,14 @@ class BookingFlow:
                 "Record the callback request for the office.",
                 self.record_callback,
                 {
-                    "name": {"type": "string"},
-                    "phone": {"type": "string", "description": "Phone number, all digits."},
-                    "address": {"type": "string"},
-                    "reason": {"type": "string", "description": "What it is about."},
+                    "name": {"type": "string", "description": "Name, if given."},
+                    "phone": {
+                        "type": "string",
+                        "description": "Phone number digits, if given, even if only part.",
+                    },
+                    "address": {"type": "string", "description": "Address or town, if given."},
+                    "reason": {"type": "string", "description": "What it is about, if given."},
                 },
-                ["name", "phone"],
             )
         ]
         if said:
@@ -819,19 +833,52 @@ class BookingFlow:
     def _phone(self, raw: str, fm: FlowManager) -> tuple[str | None, str | None]:
         """A phone number the model passed, checked against what the caller said.
 
-        Returns the ten digits, or a problem to tell the model. The digits must
-        appear, in order, in what the caller said: callers pause mid-number, so
-        a number often arrives over several turns, and those are joined first.
-        This catches a model that fills in a number the caller never gave. In a
+        Returns the ten digits, or a problem to tell the model, or
+        ``(None, INCOMPLETE)`` while the caller is still saying it.
+
+        Callers pause mid-number, and a number can arrive over several turns.
+        A model then passes part of it ("555 666 111"); live, it even read
+        that part back and asked for "one more digit". So part of a number is
+        kept, and the next part is added to it ("1" completes it), or the
+        model may pass the whole number. A caller who picks up again often
+        repeats the last group ("555 014" ... "014 2233"), so the parts are
+        joined on their overlap. If they still don't add up, the last ten
+        digits the caller said, across their turns, are tried.
+
+        The digits must appear, in order, in what the caller said (turns
+        joined), or for a number joined from parts, each part must. This
+        catches a model that fills in a number the caller never gave: in a
         live test, a model given only a name filled in the business's own
         phone number and address from its prompt.
         """
+        digits = spoken_digits(raw)
         phone = normalize_phone(raw)
+        parts = [phone] if phone else []
+        if phone is None and 0 < len(digits) < 10:
+            kept = self._state.get("phone_so_far", "")
+            joined = kept + digits
+            overlap = max(
+                (k for k in range(1, min(len(kept), len(digits)) + 1) if kept.endswith(digits[:k])),
+                default=0,
+            )
+            said = spoken_digits(self._caller_said(fm))
+            if len(joined) == 10:
+                phone, parts = joined, [kept, digits]
+            elif len(kept) + len(digits) - overlap == 10:
+                phone, parts = kept + digits[overlap:], [kept, digits]
+            elif len(joined) > 10 and len(said) >= 10 and said.endswith(digits):
+                phone = said[-10:]
+                parts = [phone]
+            else:
+                self._state["phone_so_far"] = joined if len(joined) < 10 else digits
+                return None, INCOMPLETE
         if phone is None:
             return None, f"the phone number '{raw}' doesn't have ten digits; ask for it again"
+        self._state.pop("phone_so_far", None)
         if phone == normalize_phone(self.business.phone):
             return None, "that is this business's own number, not the caller's; ask for theirs"
-        if phone not in spoken_digits(self._caller_said(fm)):
+        said = spoken_digits(self._caller_said(fm))
+        if not all(part in said for part in parts if part):
             return None, (
                 "the caller hasn't said that phone number. Never fill in a detail the caller "
                 "didn't give; ask for their phone number"
@@ -864,9 +911,14 @@ class BookingFlow:
         return any(w in said for w in words)
 
     def _validated_details(
-        self, args: FlowArgs, fm: FlowManager, *, partial: bool
+        self, args: FlowArgs, fm: FlowManager, *, address_required: bool
     ) -> tuple[dict, list[str]]:
-        """Clean up and check the details the model passed. Returns them and any problems."""
+        """Clean up and check the details the model passed. Returns them and any problems.
+
+        Only what the model passed is checked; the callers work out what is
+        still missing. ``details["phone"]`` is INCOMPLETE while the caller is
+        still saying the number.
+        """
         details: dict[str, str] = {}
         problems: list[str] = []
         for key in ("name", "address", "issue"):
@@ -874,8 +926,6 @@ class BookingFlow:
             # by phone is read back), so a long "name" can't smuggle in orders.
             if value := _text(args, key, TEXT_LIMITS[key]):
                 details[key] = value
-            elif not partial and key != "issue":
-                problems.append(f"{key} is missing")
         if self._is_business_address(details.get("address", "")):
             del details["address"]
             problems.append(
@@ -885,29 +935,70 @@ class BookingFlow:
         elif "address" in details and not self._address_said(details["address"], fm):
             del details["address"]
             # Where the address is optional (a message), it is just left out.
-            if not partial:
+            if address_required:
                 problems.append(
                     "the caller hasn't said that address. Never fill in a detail the caller "
                     "didn't give; ask for the address"
                 )
         if raw_phone := _text(args, "phone"):
             phone, problem = self._phone(raw_phone, fm)
-            if phone is None:
+            if problem == INCOMPLETE:
+                details["phone"] = INCOMPLETE
+            elif phone is None:
                 problems.append(problem or "")
             else:
                 details["phone"] = phone
                 details["phone_spoken"] = say_phone(phone)
-        elif not partial:
-            problems.append("phone is missing")
         return details, problems
 
+    async def _stay(self, result: Result) -> tuple[Result, Any]:
+        """Stay in this step. Let the model speak on the result only if it hasn't yet.
+
+        A model often asks its next question in the same reply as a tool call
+        ("And your phone number?" plus record_contact_details with just the
+        name). Running it again on the result made it ask a second question
+        straight after the first; live, a caller heard "…your phone number,
+        digit by digit?" and "Could you give me the address of the
+        property?" back to back. So when the reply already had words, the
+        result is added to the context without a new reply (Flows'
+        NO_RESPONSE). When it didn't, the model answers the result as usual.
+
+        The words of the reply are still playing when the tool returns (a few
+        milliseconds), so the end of that speech restarts the silence timer;
+        Pipecat doesn't restart it on a result that runs no reply
+        (https://github.com/pipecat-ai/pipecat/issues/7128).
+        """
+        # The model's words are noted by a processor after the LLM, which runs
+        # in its own task; let it catch up before reading the flag.
+        await asyncio.sleep(0)
+        return result, (NO_RESPONSE if self.model_spoke else None)
+
+    def _still_needed(self, saved: dict[str, str], needed: tuple[str, ...]) -> Result:
+        """What a partial save tells the model: what is still needed."""
+        result: Result = {"status": "saved", "still_needed": [k for k in needed if k not in saved]}
+        if self._state.get("phone_so_far"):
+            result["phone"] = (
+                f"incomplete: {len(self._state['phone_so_far'])} digits so far. Don't read it "
+                "back; ask only for the rest of the number."
+            )
+        return result
+
     async def record_contact_details(self, args: FlowArgs, fm: FlowManager):
+        """Save the details given so far, and move on once there are all three.
+
+        The model can call this after each detail, so each question is asked
+        once: a missing detail is not an error, just "still needed".
+        """
         self._bind(fm)
-        details, problems = self._validated_details(args, fm, partial=False)
+        details, problems = self._validated_details(args, fm, address_required=True)
+        booking = self._booking()
+        booking.update({k: v for k, v in details.items() if v != INCOMPLETE})
         if problems:
             return {"error": "; ".join(problems)}, None
-        self._booking().update(details)
-        return {"status": "recorded", "phone_digits": details["phone_spoken"]}, self.offer_node()
+        needed = ("name", "phone", "address")
+        if any(key not in booking for key in needed):
+            return await self._stay(self._still_needed(booking, needed))
+        return {"status": "recorded", "phone_digits": booking["phone_spoken"]}, self.offer_node()
 
     async def check_availability(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
@@ -994,7 +1085,10 @@ class BookingFlow:
 
     async def correct_details(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        details, problems = self._validated_details(args, fm, partial=True)
+        details, problems = self._validated_details(args, fm, address_required=True)
+        if details.get("phone") == INCOMPLETE:
+            del details["phone"]
+            problems.append("that phone number isn't complete; ask for all of it")
         if problems:
             return {"error": "; ".join(problems)}, None
         if not details:
@@ -1088,6 +1182,8 @@ class BookingFlow:
     async def find_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
         phone, problem = self._phone(_text(args, "phone"), fm)
+        if problem == INCOMPLETE:
+            return await self._stay(self._still_needed({}, ("phone",)))
         if phone is None:
             return {"error": problem}, None
         appointments = await self.calendar.find(phone)
@@ -1230,14 +1326,22 @@ class BookingFlow:
     # --- Handlers: messages ---------------------------------------------------------
 
     async def record_callback(self, args: FlowArgs, fm: FlowManager):
+        """Save the message details given so far; pass it on once it has a name,
+        a phone number and what it is about. As with contact details, a missing
+        detail is "still needed", not an error."""
         self._bind(fm)
-        details, problems = self._validated_details(args, fm, partial=True)
-        name = details.get("name")
-        if not name or "phone" not in details:
-            problems.append("a name and a ten-digit phone number are needed")
+        details, problems = self._validated_details(args, fm, address_required=False)
+        message = self._state.setdefault("message", {})
+        message.update({k: v for k, v in details.items() if v != INCOMPLETE})
+        if reason := _text(args, "reason", TEXT_LIMITS["reason"]):
+            message["reason"] = reason
         if problems:
             return {"error": "; ".join(problems)}, None
-        reason = _text(args, "reason", TEXT_LIMITS["reason"])
+        needed = ("name", "phone", "reason")
+        if any(key not in message for key in needed):
+            return await self._stay(self._still_needed(message, needed))
+        self._state.pop("message")
+        details, name, reason = message, message["name"], message["reason"]
         # The request is logged. Sending it to the office (a text, an email)
         # is not built yet.
         logger.info(

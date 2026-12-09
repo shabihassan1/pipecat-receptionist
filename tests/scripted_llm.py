@@ -44,6 +44,11 @@ def call(tool: str, **arguments: Any) -> Step:
     return Step(tool=tool, arguments=arguments)
 
 
+def call_saying(text: str, tool: str, **arguments: Any) -> Step:
+    """A reply with words and a tool call together, as models often give."""
+    return Step(text=text, tool=tool, arguments=arguments)
+
+
 def fail(error: BaseException) -> Step:
     """The request fails with this error, as the API would raise it."""
     return Step(error=error)
@@ -119,7 +124,9 @@ class ScriptedGemini:
                 await asyncio.sleep(step.delay)
             if step.error is not None:
                 raise step.error
-            if step.text is not None:
+            if step.text is not None and step.tool is not None:
+                yield _chunk(Part(text=step.text))
+            elif step.text is not None:
                 # Stream it in two pieces, as the API does.
                 middle = len(step.text) // 2
                 for piece in (step.text[:middle], step.text[middle:]):

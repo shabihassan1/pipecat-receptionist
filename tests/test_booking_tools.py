@@ -11,6 +11,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from pipecat.flows import NO_RESPONSE
 from support import details
 
 from receptionist.booking.flow import NO_CODE, NO_MORE_TRIES, BookingFlow, literal
@@ -74,13 +75,57 @@ async def test_an_address_the_caller_never_said_is_refused(flow, fm):
     assert node_name(node) == "offer_slots"
 
 
-@pytest.mark.parametrize("phone", ["555-0142", "555 014 22334 5", "call me", ""])
-async def test_a_phone_number_without_ten_digits_is_refused(flow, fm, phone):
+@pytest.mark.parametrize("phone", ["555 014 22334 5", "call me"])
+async def test_a_phone_number_that_cant_be_one_is_refused(flow, fm, phone):
     result, node = await flow.record_contact_details({**CONTACT, "phone": phone}, fm)
 
     assert "error" in result
     assert node is None
     assert "phone" not in fm.state.get("booking", {})
+
+
+async def test_part_of_a_number_is_kept_until_the_rest_comes(flow):
+    # Seen live: the number came over several turns, and the model read back
+    # "555-666-111-?" and asked for "one more digit".
+    fm = FakeFlowManager()
+    fm.hears("12 Alder Way", "It's five five five,", "six six six, one one one", "one.")
+
+    result, node = await flow.record_contact_details({**CONTACT, "phone": "555 666 111"}, fm)
+
+    assert node is NO_RESPONSE or node is None
+    assert result["still_needed"] == ["phone"]
+    assert result["phone"].startswith("incomplete: 9 digits so far. Don't read it back")
+    assert "phone" not in fm.state["booking"]
+    assert flow.failed_turns == 0
+
+    # The model passes only the new digit: it joins what was kept.
+    result, node = await flow.record_contact_details({"phone": "1"}, fm)
+
+    assert node_name(node) == "offer_slots"
+    assert fm.state["booking"]["phone"] == "5556661111"
+    assert result["phone_digits"] == "5 5 5, 6 6 6, 1 1 1 1"
+
+
+async def test_the_whole_number_after_part_of_it_also_works(flow):
+    fm = FakeFlowManager()
+    fm.hears("12 Alder Way", "It's five five five,", "zero one four two two three three.")
+    await flow.record_contact_details({"phone": "555"}, fm)
+
+    _, node = await flow.record_contact_details({**CONTACT, "phone": "555 014 2233"}, fm)
+
+    assert node_name(node) == "offer_slots"
+    assert "phone_so_far" not in fm.state
+
+
+async def test_a_repeated_group_is_joined_on_the_overlap(flow):
+    fm = FakeFlowManager()
+    fm.hears("It's 555 014,", "014 2233.", "12 Alder Way")
+    await flow.record_contact_details({"phone": "555 014"}, fm)
+
+    _, node = await flow.record_contact_details({**CONTACT, "phone": "014 2233"}, fm)
+
+    assert node_name(node) == "offer_slots"
+    assert fm.state["booking"]["phone"] == "5550142233"
 
 
 @pytest.mark.parametrize(
@@ -132,12 +177,22 @@ async def test_the_business_number_is_refused_even_if_the_caller_says_it(flow):
     assert "business's own number" in result["error"]
 
 
-async def test_missing_contact_details_are_named(flow, fm):
-    result, node = await flow.record_contact_details({"name": "Dana"}, fm)
+async def test_details_are_saved_one_at_a_time(flow, fm):
+    # A missing detail is "still needed", not an error, so the model can save
+    # each detail as the caller gives it and ask for the next one once.
+    result, node = await flow.record_contact_details({"name": "Dana", "phone": ""}, fm)
+    assert result == {"status": "saved", "still_needed": ["phone", "address"]}
+    assert node is None  # the model didn't speak in this reply, so it answers the result
 
-    assert node is None
-    assert "address is missing" in result["error"]
-    assert "phone is missing" in result["error"]
+    flow.model_spoke = True
+    result, node = await flow.record_contact_details({"phone": "555 014 2233"}, fm)
+    assert result == {"status": "saved", "still_needed": ["address"]}
+    # It already asked its next question in the same reply: no second one.
+    assert node is NO_RESPONSE
+
+    _, node = await flow.record_contact_details({"address": "12 Alder Way"}, fm)
+    assert node_name(node) == "offer_slots"
+    assert fm.state["booking"]["name"] == "Dana"
 
 
 async def test_braces_in_caller_text_cant_reach_the_prompt_templates(flow, fm):
@@ -455,11 +510,18 @@ async def test_find_booking_only_searches_a_number_the_caller_said(flow, fm):
     assert node is None
 
 
-async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):
-    result, node = await flow.record_callback({"name": "Dana", "phone": "12"}, fm)
+async def test_a_message_needs_a_name_a_real_number_and_what_it_is_about(flow, fm):
+    # Seen live: record_callback with only the name, and empty phone and address.
+    result, node = await flow.record_callback({"name": "Dana", "phone": "", "address": ""}, fm)
+    assert result == {"status": "saved", "still_needed": ["phone", "reason"]}
+    assert node is None
 
+    result, node = await flow.record_callback({"phone": "555 014 22334 5"}, fm)
     assert "error" in result and node is None
-    result, node = await flow.record_callback({"name": "Dana", "phone": "5550142233"}, fm)
+
+    result, node = await flow.record_callback(
+        {"phone": "5550142233", "reason": "wants a quote"}, fm
+    )
     assert node_name(node) == "wrap_up"
     assert node["pre_actions"][0]["text"].startswith("I've passed your message on")
 
@@ -467,7 +529,8 @@ async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):
 async def test_a_made_up_address_is_left_out_of_a_message(flow, fm):
     # Seen live: with no address given, the model recorded the business's town.
     result, node = await flow.record_callback(
-        {"name": "Dana Whitfield", "phone": "5550142233", "address": "Brookfield"}, fm
+        {"name": "Dana Whitfield", "phone": "5550142233", "address": "Brookfield", "reason": "x"},
+        fm,
     )
 
     assert result["status"] == "recorded"
@@ -528,19 +591,21 @@ async def test_two_failed_caller_turns_in_a_row_go_to_a_person(flow, fm):
     record = tool(flow.contact_node(), "record_contact_details")
 
     flow.caller_turn()
-    result, node = await record({**CONTACT, "phone": "555 01"}, fm)
+    result, node = await record({**CONTACT, "phone": "555 014 2233 01"}, fm)
     assert "error" in result and node is None
     # A second error in the same caller turn (the model retried) counts once.
-    result, node = await record({**CONTACT, "phone": "555 02"}, fm)
+    result, node = await record({**CONTACT, "phone": "555 014 2233 02"}, fm)
     assert "error" in result and node is None
     assert flow.failed_turns == 1
 
     flow.caller_turn()
-    result, node = await record({**CONTACT, "phone": "555 03"}, fm)
+    result, node = await record({**CONTACT, "phone": "555 014 2233 03"}, fm)
 
     assert result == {"status": "transferring"}
     assert node_name(node) == "transfer"
-    assert fm.state["transfer"]["reason"].startswith("couldn't help: the phone number '555 03'")
+    assert fm.state["transfer"]["reason"].startswith(
+        "couldn't help: the phone number '555 014 2233 03'"
+    )
 
 
 async def test_a_turn_that_goes_fine_starts_the_count_over(flow, fm):
@@ -548,10 +613,10 @@ async def test_a_turn_that_goes_fine_starts_the_count_over(flow, fm):
     record = tool(flow.contact_node(), "record_contact_details")
 
     flow.caller_turn()
-    await record({**CONTACT, "phone": "555 01"}, fm)
+    await record({**CONTACT, "phone": "555 014 2233 01"}, fm)
     flow.caller_turn()  # a turn with no failure in it
     flow.caller_turn()
-    result, node = await record({**CONTACT, "phone": "555 02"}, fm)
+    result, node = await record({**CONTACT, "phone": "555 014 2233 02"}, fm)
 
     assert "error" in result and node is None
     assert flow.failed_turns == 1
@@ -577,7 +642,7 @@ async def test_handing_over_can_be_turned_off(store, fm):
 
     for _ in range(3):
         flow.caller_turn()
-        _, node = await record({**CONTACT, "phone": "555"}, fm)
+        _, node = await record({**CONTACT, "phone": "555 014 2233 4"}, fm)
         assert node is None
 
 
