@@ -105,6 +105,11 @@ class Settings:
     # to five minutes. 0 always asks the main model first. Gemini only.
     llm_cooldown_secs: float = 60.0
     groq_llm_model: str = "openai/gpt-oss-120b"
+    # How long a Groq reasoning model thinks before it answers: "low",
+    # "medium" or "high" for GPT-OSS, "none" or "default" for Qwen. None sends
+    # nothing, so Groq's own default for the model applies. Unset, GPT-OSS
+    # models get "low" (see GPT_OSS_REASONING_EFFORT) and others None.
+    groq_reasoning_effort: str | None = None
     openai_llm_model: str = "gpt-4.1"
     anthropic_llm_model: str = "claude-sonnet-4-6"
     # Any server with an OpenAI-style chat completions API. Both are required
@@ -197,6 +202,30 @@ def _number(value: str | None, name: str, *, allow_zero: bool = False) -> float 
         limit = "zero or more" if allow_zero else "greater than zero"
         raise ConfigError(f"{name} must be {limit}, not {value!r}.")
     return number
+
+
+GROQ_REASONING_EFFORTS = ("none", "default", "low", "medium", "high")
+
+# GPT-OSS on Groq thinks before every answer, by default for a while: in a
+# live call, 3.0 s of a 3.7 s wait for the first words. At "low" it answered
+# in 0.5 to 0.9 s and still called the right tools (2026-12-09).
+GPT_OSS_REASONING_EFFORT = "low"
+
+
+def _groq_reasoning_effort(env: Mapping[str, str], model: str) -> str | None:
+    """GROQ_REASONING_EFFORT: unset means the model's default here; set but empty sends nothing."""
+    value = env.get("GROQ_REASONING_EFFORT")
+    if value is None:
+        return GPT_OSS_REASONING_EFFORT if model.startswith("openai/gpt-oss") else None
+    value = value.strip().lower()
+    if not value:
+        return None
+    if value not in GROQ_REASONING_EFFORTS:
+        raise ConfigError(
+            f"GROQ_REASONING_EFFORT={value!r} is not supported. Use one of: "
+            f"{', '.join(GROQ_REASONING_EFFORTS)}, or leave it empty to send none."
+        )
+    return value
 
 
 def _check_api_keys(selected: Mapping[str, str], get: Callable[[str], str | None]) -> None:
@@ -304,6 +333,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         or defaults.llm_timeout_secs,
         llm_cooldown_secs=cooldown if cooldown is not None else defaults.llm_cooldown_secs,
         groq_llm_model=get("GROQ_LLM_MODEL") or defaults.groq_llm_model,
+        groq_reasoning_effort=_groq_reasoning_effort(
+            env, get("GROQ_LLM_MODEL") or defaults.groq_llm_model
+        ),
         openai_llm_model=get("OPENAI_LLM_MODEL") or defaults.openai_llm_model,
         anthropic_llm_model=get("ANTHROPIC_LLM_MODEL") or defaults.anthropic_llm_model,
         openai_compatible_base_url=base_url,

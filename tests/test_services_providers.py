@@ -259,3 +259,21 @@ def test_defaults_match_pipecats_own():
     openai_tts = OpenAIRealtimeTTSService(api_key="k")
     assert openai_tts._settings.model == DEFAULTS.openai_tts_model
     assert openai_tts._settings.voice == DEFAULTS.openai_tts_voice
+
+
+@pytest.mark.parametrize("effort", ["low", None])
+def test_groq_gets_its_reasoning_effort(settings, effort):
+    llm = build_llm(
+        dataclasses.replace(settings, llm_provider="groq", groq_reasoning_effort=effort), "prompt"
+    )
+
+    assert llm._settings.reasoning_effort == effort
+
+
+@pytest.mark.parametrize(
+    ("model", "developer"), [("openai/gpt-oss-120b", True), ("qwen/qwen3.8-27b", False)]
+)
+def test_groq_sends_developer_messages_only_to_models_that_take_them(settings, model, developer):
+    groq = dataclasses.replace(settings, llm_provider="groq", groq_llm_model=model)
+
+    assert build_llm(groq, "prompt").supports_developer_role is developer

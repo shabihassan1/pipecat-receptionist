@@ -271,3 +271,21 @@ def test_repr_never_contains_any_key_or_the_compatible_server():
     assert "secret" not in str(settings)
     assert "stt=deepgram/nova-3-general" in repr(settings)
     assert "llm=openai-compatible/some-model" in repr(settings)
+
+
+GROQ = {**NO_GEMINI, "LLM_PROVIDER": "groq", "GROQ_API_KEY": "g"}
+
+
+def test_groq_reasoning_effort_defaults_and_can_be_cleared():
+    # GPT-OSS thinks less by default here; other models get Groq's default.
+    assert load_settings(GROQ).groq_reasoning_effort == "low"
+    qwen = {**GROQ, "GROQ_LLM_MODEL": "qwen/qwen3.8-27b"}
+    assert load_settings(qwen).groq_reasoning_effort is None
+    # Set but empty sends none, for a model that doesn't reason.
+    assert load_settings({**GROQ, "GROQ_REASONING_EFFORT": " "}).groq_reasoning_effort is None
+    assert load_settings({**GROQ, "GROQ_REASONING_EFFORT": "High"}).groq_reasoning_effort == "high"
+
+
+def test_an_unknown_groq_reasoning_effort_is_named():
+    with pytest.raises(ConfigError, match="GROQ_REASONING_EFFORT='max'"):
+        load_settings({**GROQ, "GROQ_REASONING_EFFORT": "max"})

@@ -214,13 +214,20 @@ def _build_gemini_llm(settings: Settings, system_prompt: str) -> LLMService:
 
 
 def _build_groq_llm(settings: Settings, system_prompt: str) -> LLMService:
-    return GroqLLMService(
+    llm = GroqLLMService(
         api_key=_needs(settings.groq_api_key, "groq", "GROQ_API_KEY"),
         settings=GroqLLMService.Settings(
             model=settings.groq_llm_model,
             system_instruction=system_prompt,
+            # None sends no reasoning_effort, so Groq's default for the model applies.
+            reasoning_effort=settings.groq_reasoning_effort,
         ),
     )
+    # The call flow sends each step's instructions as a "developer" message.
+    # GPT-OSS accepts that role; Qwen's chat template on Groq rejects the whole
+    # request ("Unexpected message role"), so other models get "user" messages.
+    llm.supports_developer_role = settings.groq_llm_model.startswith("openai/gpt-oss")
+    return llm
 
 
 def _build_openai_llm(settings: Settings, system_prompt: str) -> LLMService:
