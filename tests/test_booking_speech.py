@@ -6,12 +6,16 @@ import pytest
 from support import local
 
 from receptionist.booking.speech import (
+    needs_spelling,
     normalize_phone,
+    normalize_spoken_code,
     say_day,
     say_phone,
     say_window,
     spell_code,
+    spell_word,
     spoken_digits,
+    surname,
 )
 from receptionist.calendar import Slot
 
@@ -76,3 +80,53 @@ def test_codes_are_spelled_phonetically():
 def test_digits_are_picked_out_of_speech_in_order():
     assert spoken_digits("It's five five 5, oh one... 4!") == "555014"
     assert spoken_digits("Dana Whitfield.") == ""
+
+
+@pytest.mark.parametrize(
+    ("spoken", "code"),
+    [
+        ("K7P3", "K7P3"),
+        ("k7p3", "K7P3"),
+        ("k-7 p 3", "K7P3"),
+        ("K as in kilo, 7, P as in papa, 3", "K7P3"),
+        ("kilo seven papa three", "K7P3"),
+        ("Kay, seven, pee, three.", "K7P3"),
+        ("My code is C as in Charlie, F for foxtrot, P as in Peter, 3.", "CFP3"),
+        # The example word wins over a misheard letter: "OK as in kilo" is K.
+        ("OK as in kilo 7 P as in papa 3", "K7P3"),
+        ("x-ray 4 yankee 9", "X4Y9"),
+        ("double check", "DOUBLECHECK"),
+        ("", ""),
+    ],
+)
+def test_spoken_codes_are_normalized(spoken, code):
+    assert normalize_spoken_code(spoken) == code
+
+
+def test_a_letter_no_code_uses_stays_so_the_code_fails_to_match():
+    # "oscar" is O, which the code alphabet leaves out: a wrong code, not a guess.
+    assert normalize_spoken_code("oscar one") == "O1"
+
+
+@pytest.mark.parametrize(
+    ("name", "spelled"),
+    [
+        ("Smith", False),
+        ("smith", False),
+        ("Whitfield", True),
+        ("Smith-Jones", False),
+        ("Smith-Whitfield", True),
+        ("O'Brien", True),
+        ("Nguyen", False),
+    ],
+)
+def test_only_uncommon_surnames_are_spelled(name, spelled):
+    assert needs_spelling(name) is spelled
+
+
+def test_names_are_spelled_letter_by_letter():
+    assert spell_word("Whitfield") == "W, H, I, T, F, I, E, L, D"
+    assert spell_word("O'Brien") == "O, apostrophe, B, R, I, E, N"
+    assert spell_word("Lee-Ann") == "L, E, E, dash, A, N, N"
+    assert surname("Dana Whitfield") == "Whitfield"
+    assert surname("Dana") == "Dana"

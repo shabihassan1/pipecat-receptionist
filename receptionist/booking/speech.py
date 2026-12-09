@@ -87,3 +87,110 @@ def say_phone(digits: str) -> str:
 def spell_code(code: str) -> str:
     """ "K7PA" as "K as in kilo, 7, P as in papa, A as in alpha"."""
     return ", ".join(f"{ch} as in {_NATO[ch]}" if ch in _NATO else ch for ch in code)
+
+
+# --- Confirmation codes, as callers say them -----------------------------------
+
+# Every NATO word, not only the ones codes use: a caller who says "oscar" means
+# O, which no code contains, so the code is simply wrong rather than misread.
+_NATO_WORDS = {
+    "alpha": "A", "alfa": "A", "bravo": "B", "charlie": "C", "delta": "D", "echo": "E",
+    "foxtrot": "F", "golf": "G", "hotel": "H", "india": "I", "juliet": "J", "juliett": "J",
+    "kilo": "K", "lima": "L", "mike": "M", "november": "N", "oscar": "O", "papa": "P",
+    "quebec": "Q", "romeo": "R", "sierra": "S", "tango": "T", "uniform": "U", "victor": "V",
+    "whiskey": "W", "whisky": "W", "xray": "X", "x-ray": "X", "yankee": "Y", "zulu": "Z",
+}  # fmt: skip
+
+# How speech-to-text writes a letter said on its own: "kay", "double you".
+_LETTER_NAMES = {
+    "ay": "A", "bee": "B", "see": "C", "sea": "C", "dee": "D", "ee": "E", "ef": "F", "eff": "F",
+    "gee": "G", "aitch": "H", "jay": "J", "kay": "K", "el": "L", "em": "M", "en": "N",
+    "pea": "P", "pee": "P", "cue": "Q", "queue": "Q", "are": "R", "ar": "R", "ess": "S",
+    "tea": "T", "tee": "T", "you": "U", "vee": "V", "ex": "X", "why": "Y", "zed": "Z", "zee": "Z",
+}  # fmt: skip
+
+# Words around a code that are not part of it: "my code is K7P3".
+_CODE_FILLER = {
+    "my", "code", "is", "its", "it's", "it", "the", "confirmation", "number", "uh", "um",
+    "and", "then", "that's", "thats", "ok", "okay", "so", "yes", "yeah", "sure",
+}  # fmt: skip
+
+
+def normalize_spoken_code(text: str) -> str:
+    """A confirmation code as a caller or an LLM might pass it, in its stored form.
+
+    Handles "K7P3", "k-7 p 3", "K as in kilo, 7, P as in papa, 3", "kilo seven
+    papa three" and "kay seven pee three". In "K as in kilo" (or "K for kilo")
+    the example word decides the letter: speech-to-text gets "kilo" right more
+    often than a lone "K", which it may write as "OK" or "Kay". Words that are
+    neither letters nor digits are dropped.
+    """
+    words = re.findall(r"x-ray|[a-z]+'[a-z]+|[a-z0-9]+", text.lower())
+    code = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        # "K as in kilo" / "K for kilo": take the letter from the example word.
+        if words[i + 1 : i + 3] == ["as", "in"] and i + 3 < len(words):
+            code.append(_NATO_WORDS.get(words[i + 3], words[i + 3][0].upper()))
+            i += 4
+            continue
+        if words[i + 1 : i + 2] == ["for"] and i + 2 < len(words) and len(word) <= 3:
+            code.append(_NATO_WORDS.get(words[i + 2], words[i + 2][0].upper()))
+            i += 3
+            continue
+        if word in _NATO_WORDS:
+            code.append(_NATO_WORDS[word])
+        elif word in _DIGIT_WORDS and word not in ("o", "oh"):
+            code.append(_DIGIT_WORDS[word])
+        elif word in _LETTER_NAMES:
+            code.append(_LETTER_NAMES[word])
+        elif word not in _CODE_FILLER:
+            # "k7p3", "k", "7": each letter and digit as it is.
+            code.append(word.upper())
+        i += 1
+    return "".join(code)
+
+
+# --- Spelling names back ---------------------------------------------------------
+
+# Common US surnames that have one usual spelling, so a caller gains nothing
+# from hearing them spelled. A surname not in this list is spelled back in the
+# read-back, letter by letter. Names with several common spellings (Gray/Grey,
+# Reed/Reid, Gonzalez/Gonzales) are deliberately left out.
+_COMMON_SURNAMES = """
+    smith johnson williams brown jones miller davis wilson anderson thomas taylor
+    moore jackson martin lee thompson white harris clark lewis robinson walker
+    young allen king wright scott hill green adams nelson baker hall campbell
+    mitchell carter roberts phillips evans turner parker edwards collins stewart
+    morris murphy cook rogers morgan cooper peterson bailey kelly howard cox ward
+    richardson watson brooks wood james bennett hughes price sanders long ross
+    foster powell jenkins perry russell sullivan bell coleman butler henderson
+    barnes fisher jordan hamilton graham griffin wallace west cole bryant gibson
+    ellis stevens murray ford marshall owens harrison woods washington kennedy
+    wells henry freeman webb tucker burns hunter gordon shaw mason black rose
+    stone fox warren mills rice grant hunt hart knight lane ray berry carpenter
+    lawrence garcia martinez lopez perez nguyen patel kim chen
+"""
+COMMON_SURNAMES = frozenset(_COMMON_SURNAMES.split())
+
+
+def surname(name: str) -> str:
+    """The last word of a full name: "Dana Whitfield" is "Whitfield"."""
+    words = name.split()
+    return words[-1].strip(".,") if words else ""
+
+
+def needs_spelling(last_name: str) -> bool:
+    """Whether to spell a surname back: unless every part is a common surname.
+
+    "Smith" isn't spelled; "Whitfield" and "Smith-Whitfield" are.
+    """
+    parts = [p for p in re.split(r"[-'\s]", last_name.lower()) if p]
+    return bool(parts) and not all(p in COMMON_SURNAMES for p in parts)
+
+
+def spell_word(word: str) -> str:
+    """Letter by letter, the way a receptionist spells: "W, H, I, T, F, I, E, L, D"."""
+    names = {"-": "dash", "'": "apostrophe"}
+    return ", ".join(names.get(ch, ch.upper()) for ch in word if ch.isalpha() or ch in names)
