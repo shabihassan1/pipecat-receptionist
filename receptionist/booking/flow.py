@@ -89,6 +89,14 @@ NO_CODE = (
     "the office will call you back. What's your name?"
 )
 
+# What the model is told to ask for next, per missing detail.
+_ASK_FOR = {
+    "name": "their full name",
+    "phone": "their phone number",
+    "address": "the address of the visit",
+    "reason": "what the message is about",
+}
+
 # _phone's answer when the caller hasn't finished saying the number.
 INCOMPLETE = "incomplete"
 
@@ -114,6 +122,27 @@ def literal(text: str) -> str:
     front makes Flows keep it as written.
     """
     return _PLACEHOLDER.sub(lambda m: "\\" + m.group(0), text)
+
+
+def _nullable_optionals(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    """Let every optional string parameter be null too.
+
+    GPT-OSS on Groq sends null for a parameter it has no value for, and Groq
+    checks tool calls against the schema on its side: a null where only a
+    string is allowed fails the whole request (live: record_contact_details
+    with ``"name": null``). An enum can't hold null, so its values move into
+    the description; the handlers check them anyway. Pipecat turns the
+    ``["string", "null"]`` type into the ``anyOf`` that Gemini accepts.
+    """
+    result = {}
+    for name, prop in properties.items():
+        if name not in required and prop.get("type") == "string":
+            prop = {**prop, "type": ["string", "null"]}
+            if values := prop.pop("enum", None):
+                choices = f"One of: {', '.join(values)}."
+                prop["description"] = f"{prop.get('description', '')} {choices}".strip()
+        result[name] = prop
+    return result
 
 
 def _letters_and_digits(text: str) -> str:
@@ -212,7 +241,7 @@ class BookingFlow:
         return FlowsFunctionSchema(
             name=name,
             description=description,
-            properties=properties or {},
+            properties=_nullable_optionals(properties or {}, required or []),
             required=required or [],
             handler=handler,
         )
@@ -423,7 +452,8 @@ class BookingFlow:
             "booking_contact",
             "Get the caller's full name, best phone number, and the address of the visit, "
             "asking for one at a time. Each time the caller gives one or more of them, call "
-            "record_contact_details with what they gave; it tells you what is still needed. "
+            "record_contact_details with what they gave; then ask only for its ask_next, in "
+            "one short question. "
             "If it reports a problem with a detail, ask for that detail again. Never read a "
             "phone number back until record_contact_details has accepted all of it.",
             [
@@ -664,8 +694,9 @@ class BookingFlow:
         task = (
             "Take a message: get the caller's name, phone number, and what it is about, one "
             "at a time, and their address or town if it matters. Each time the caller gives "
-            "one or more of them, call record_callback with what they gave; it tells you "
-            "what is still needed. Never read a phone number back until it is accepted."
+            "one or more of them, call record_callback with what they gave; then ask only for "
+            "its ask_next, in one short question. Never read a phone number back until it is "
+            "accepted."
         )
         functions = [
             self._tool(
@@ -971,8 +1002,15 @@ class BookingFlow:
         return result, (NO_RESPONSE if self.model_spoke else None)
 
     def _still_needed(self, saved: dict[str, str], needed: tuple[str, ...]) -> Result:
-        """What a partial save tells the model: what is still needed."""
-        result: Result = {"status": "saved", "still_needed": [k for k in needed if k not in saved]}
+        """What a partial save tells the model: what is still needed, and the one to ask for.
+
+        Naming a single next detail matters: told only "phone and address are
+        still needed", GPT-OSS asked for both, and twice, in one reply.
+        """
+        missing = [k for k in needed if k not in saved]
+        result: Result = {"status": "saved", "still_needed": missing}
+        if missing:
+            result["ask_next"] = _ASK_FOR[missing[0]]
         if self._state.get("phone_so_far"):
             result["phone"] = (
                 f"incomplete: {len(self._state['phone_so_far'])} digits so far. Don't read it "

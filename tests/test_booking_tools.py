@@ -181,12 +181,17 @@ async def test_details_are_saved_one_at_a_time(flow, fm):
     # A missing detail is "still needed", not an error, so the model can save
     # each detail as the caller gives it and ask for the next one once.
     result, node = await flow.record_contact_details({"name": "Dana", "phone": ""}, fm)
-    assert result == {"status": "saved", "still_needed": ["phone", "address"]}
+    assert result == {
+        "status": "saved",
+        "still_needed": ["phone", "address"],
+        "ask_next": "their phone number",
+    }
     assert node is None  # the model didn't speak in this reply, so it answers the result
 
     flow.model_spoke = True
     result, node = await flow.record_contact_details({"phone": "555 014 2233"}, fm)
-    assert result == {"status": "saved", "still_needed": ["address"]}
+    assert result["still_needed"] == ["address"]
+    assert result["ask_next"] == "the address of the visit"
     # It already asked its next question in the same reply: no second one.
     assert node is NO_RESPONSE
 
@@ -513,7 +518,8 @@ async def test_find_booking_only_searches_a_number_the_caller_said(flow, fm):
 async def test_a_message_needs_a_name_a_real_number_and_what_it_is_about(flow, fm):
     # Seen live: record_callback with only the name, and empty phone and address.
     result, node = await flow.record_callback({"name": "Dana", "phone": "", "address": ""}, fm)
-    assert result == {"status": "saved", "still_needed": ["phone", "reason"]}
+    assert result["still_needed"] == ["phone", "reason"]
+    assert result["ask_next"] == "their phone number"
     assert node is None
 
     result, node = await flow.record_callback({"phone": "555 014 22334 5"}, fm)
@@ -746,3 +752,15 @@ async def test_every_node_text_goes_through_literal(flow, fm, store):
 
     assert r"\{{ selected }}" in node["pre_actions"][0]["text"]
     assert r"\{{ selected }}" in node["task_messages"][0]["content"]
+
+
+def test_optional_parameters_accept_null_and_required_ones_dont(flow):
+    # GPT-OSS on Groq sends null for a parameter it has no value for, and
+    # Groq rejects the whole request if the schema doesn't allow it.
+    [record] = flow.contact_node()["functions"]
+    assert record.properties["name"]["type"] == ["string", "null"]
+    [check, hold] = flow.offer_node()["functions"]
+    part = check.properties["part_of_day"]
+    assert part["type"] == ["string", "null"] and "enum" not in part
+    assert part["description"].endswith("One of: morning, afternoon, any.")
+    assert hold.properties["slot_id"]["type"] == "string"
