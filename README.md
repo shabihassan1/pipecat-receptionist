@@ -430,6 +430,42 @@ Measured with a scripted WebRTC caller reading "It's five five five, [0.6 s] zer
 one four, [0.6 s] two two three three.": one turn and one LLM request, with all ten
 digits in it.
 
+### One question at a time
+
+On a live call on Groq, the model saved a message with only the caller's name
+while asking for their phone number, and then, on the tool's result, asked for
+the address too: two questions back to back. Later, with the number arriving
+in pieces, it read back "555-666-111" and asked for "one more digit".
+
+- **Details are saved as they come.** `record_contact_details` and
+  `record_callback` take whatever the caller just gave. A missing detail is
+  "still needed", not an error (so it isn't counted as a failed turn), and the
+  result names one `ask_next` detail.
+- **No second question.** When the reply that saved a detail already said
+  something, the model isn't asked to speak again on the result (Flows'
+  `NO_RESPONSE`). The prompt also says not to ask anything in a reply that calls
+  a tool.
+- **A phone number can come in parts.** Part of a number is kept and the next
+  part joins it, also when the caller repeats the last group ("555 014" ... "014
+  2233"). Each part must be something the caller said. The model is told to read
+  a number back only once a tool has accepted all of it.
+- **Optional tool parameters accept null.** GPT-OSS sends null for a parameter
+  it has no value for, and Groq rejects the whole request when the schema says
+  "string".
+
+### When the LLM fails
+
+The Gemini layer retries a failed request on a fallback model and apologizes
+only when both fail. Other providers get a smaller guard: if a request fails
+before the reply said anything (a 429, a server error, a timeout), Riley says the
+same fixed apology, and on the second failed turn in a row she hands over to a
+person. Without it the caller heard nothing, and with no speech the silence
+timer never started either. There is no retry or fallback model for them yet.
+
+On Groq's free tier, a call's requests can outrun the per-minute token limit.
+The OpenAI client that Pipecat uses for Groq then waits and retries on its own,
+twice, for as long as Groq's `retry-after` says, with the caller hearing nothing.
+
 ### Spelling the surname
 
 The read-back spells the surname letter by letter when it isn't one of the common
@@ -477,6 +513,7 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_MODEL` | | Required when `LLM_PROVIDER=openai-compatible`. |
 | `OPENAI_COMPATIBLE_API_KEY` | | Optional. Leave it empty for a local server that doesn't check keys. |
 | `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | Each provider has a model setting; see [.env.example](.env.example). |
+| `GROQ_REASONING_EFFORT` | `low` for GPT-OSS models | How long a Groq reasoning model thinks before it answers: `low`, `medium` or `high` (`none` or `default` for Qwen). Set it empty to send none, so Groq's own default applies. |
 | `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini only. Tried once when the main model fails. Empty retries the main model. |
 | `LLM_TIMEOUT_SECS` | `5` | Gemini only. Wait for the LLM's first words before trying the fallback. |
 | `LLM_COOLDOWN_SECS` | `60` | Gemini only. After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
@@ -516,7 +553,7 @@ selection, defaults and missing keys) but nobody has run it here yet.
 | STT | `deepgram` | `DEEPGRAM_API_KEY` | `nova-3-general` | Not yet |
 | STT | `groq` | `GROQ_API_KEY` | `whisper-large-v3-turbo` | Not yet |
 | LLM | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.6-flash`, fallback `gemini-3.5-flash-lite` | Yes, in calls and smoke tests |
-| LLM | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | One spoken call with a tool call (`transfer_to_human`), 2026-12-09 |
+| LLM | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b`, reasoning effort `low` | Yes, with tools: scripted bookings, cancellations and transfers, and spoken transfers (2026-12-09). Free tier: see [Latency](#latency-on-free-tiers). |
 | LLM | `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Not yet |
 | LLM | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` | Not yet |
 | LLM | `openai-compatible` | `OPENAI_COMPATIBLE_API_KEY` (optional) | none: set the server and model | Smoke test against Gemini's OpenAI-compatible endpoint (2026-12-08). Not yet against OpenRouter, Together, Fireworks, Ollama or vLLM. |
@@ -670,14 +707,35 @@ scripted text calls):
 - **Scripted text calls:** a cancellation and a reschedule (each after the code
   check), three wrong codes leading to a message, a booking, a transfer and an
   emergency all went as designed. The median tool turn started speaking 0.9 to
-  1.7 s after the caller's turn. Free-tier Gemini was better than on 2026-12-08: 3 of 34 turns ended in the
-  apology. In one call two apologies came in a row, and Riley handed over to a
-  person as designed.
+  1.7 s after the caller's turn. Free-tier Gemini was better than on 2026-12-08:
+  3 of 34 turns ended in the apology. In one call two apologies came in a row,
+  and Riley handed over to a person as designed.
+
+**Groq** (2026-12-09, 11:59 to 13:33 UTC, free tier; scripted text calls and
+spoken calls):
+
+- **`openai/gpt-oss-120b` is the only model here that handled the tools well.**
+  At Groq's default reasoning effort it completed bookings and cancellations, but
+  in one live call it spent 3.0 s of a 3.7 s wait thinking. At `low`, it answered
+  in 0.5 to 0.9 s on most turns when not rate-limited (0.18 s of thinking before a
+  transfer),
+  so `low` is the default for GPT-OSS. `openai/gpt-oss-20b` invented a phone number,
+  reordered a confirmation code, and picked the wrong tool. `qwen/qwen3.8-27b`
+  spoke its reasoning ("Thinking:") and didn't call the transfer tool.
+- **The free tier doesn't last a day of calls.** A booking call is about 10 LLM
+  requests of 2,000 to 3,000 tokens each. `gpt-oss-120b`'s limit was 200,000
+  tokens a day, so about 7 or 8 calls, and within a call the per-minute limit
+  throttled requests: the client waited out 429s silently, and first words took
+  10 to 30 s on several turns. Once the daily limit was reached, every request
+  failed: Riley apologized, then handed over to a person.
+- **Turn-taking doesn't depend on the LLM,** so the silence and pause numbers
+  above hold on Groq too. A spoken transfer on Groq started "please hold" 6.4 s
+  after the caller stopped, including the 2.5 s for the trailing "please".
 
 The conclusion for now: free tiers are fine for building and testing the bot's
 logic, but not for dependable real-time calls. Cartesia fixes the voice. The LLM is
-the remaining weak point, and it is swappable by config: a paid Gemini key, or
-another provider (see [Providers](#providers-bring-your-own-key)).
+the remaining weak point, and it is swappable by config: a paid Gemini or Groq key,
+or another provider (see [Providers](#providers-bring-your-own-key)).
 
 ## Roadmap
 
