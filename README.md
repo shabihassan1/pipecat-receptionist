@@ -11,7 +11,11 @@ point: every behavior should be measured and, eventually, tested in CI.
 The bot runs in the browser. It answers questions about the business from a
 single facts file, and it books, reschedules and cancels visits against a real
 calendar, where two callers can never get the same slot (see
-[Booking](#booking)). Emergencies get safety advice and an urgent callback.
+[Booking](#booking)). It also behaves like a receptionist on a real call (see
+[Real-call behavior](#real-call-behavior)): it checks on a caller who goes quiet,
+recovers when a cough cuts it off, asks for the confirmation code before changing
+a booking, waits out the pauses in a phone number, and hands the caller to a person
+on request, after failing twice, or in an emergency.
 
 ## Quickstart
 
@@ -49,7 +53,8 @@ call with a scripted caller, headlessly:
 uv run scripts/smoke_test.py
 uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
 uv run scripts/booking_call.py                        # book a visit, turn by turn
-uv run scripts/booking_call.py --scenario reschedule  # or cancel
+uv run scripts/booking_call.py --scenario reschedule  # or cancel, wrong-code,
+                                                      # transfer, emergency
 uv run scripts/booking_call.py --interactive          # you type the caller's lines
 ```
 
@@ -76,7 +81,11 @@ flowchart LR
 
 | File | Role |
 |---|---|
-| `bot.py` | Entry point. Builds the pipeline and runs it under Pipecat's dev runner. |
+| `bot.py` | Entry point. Builds a call around the browser transport and runs it under Pipecat's dev runner. |
+| `receptionist/call.py` | Puts one call together: the pipeline, the flow, and the real-call behavior. The tests build the same call. |
+| `receptionist/silence.py` | "Are you still there?", then a polite hang-up. |
+| `receptionist/ending.py` | Ends a call: mutes the caller, says the last words uninterruptibly, then hangs up. |
+| `receptionist/turns.py` | Turn-taking: longer pauses while the caller gives details, and which transcripts may start a turn. |
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
 | `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per part, one builder per provider. |
 | `receptionist/resilience.py` | Gemini LLM that retries on a fallback model, sets a stalling model aside, and never ends in silence. |
@@ -88,6 +97,7 @@ flowchart LR
 | `receptionist/calendar/` | The calendar: which windows exist, and the SQLite store that never overbooks them. |
 | `receptionist/metrics.py` | Logs each service's time to first byte, every turn. |
 | `receptionist/text_call.py` | Runs a call on typed turns, for tests and the scripted caller. |
+| `tests/voice_harness.py` | Runs a call with timed (silent) speech and real turn-taking, for the silence, noise and transfer tests. |
 | `scripts/smoke_test.py` | One headless turn through the real LLM and TTS, with timings. |
 | `scripts/booking_call.py` | A whole call through the real LLM with a scripted (or typed) caller, with per-turn latency. |
 
@@ -240,7 +250,9 @@ flowchart LR
     offer -- hold_slot --> readback[Read back<br/>confirm_booking]
     readback --> wrap([Wrap up])
     triage -- manage_booking --> find[Find by phone]
-    find --> existing[Read the booking back]
+    find --> verify[Ask for the code<br/>verify_code]
+    verify -- code matches --> existing[Read the booking back]
+    verify -- no code, or 3 wrong --> callback
     existing -- start_reschedule --> offer
     offer -- hold_slot, when moving --> move[Confirm the move<br/>confirm_reschedule]
     move --> wrap
@@ -248,10 +260,10 @@ flowchart LR
     cancel --> wrap
     triage -- take_message --> callback[Callback details]
     callback --> wrap
-    any((Any step)) -- report_emergency --> emergency[Safety advice,<br/>urgent callback]
-    emergency --> wrap
+    any((Any step)) -- report_emergency, transfer_to_human --> transfer[Please hold,<br/>then hang up]
     wrap -. anything else? .-> issue
     wrap -.-> find
+    wrap -- end_call --> goodbye([Goodbye, hang up])
 ```
 
 - **`confirm_booking` exists only in the read-back step**, which the call reaches
@@ -259,12 +271,15 @@ flowchart LR
   explicit yes in its own step too.
 - **The LLM is never trusted with the rules.** Every tool handler validates its
   arguments: a window must be a real one the business offers, inside the lead time
-  and the two-week horizon; only bookings this call looked up can be cancelled or
-  moved. A phone number must have ten digits, and the caller must actually have
-  said them (a number read out over several turns counts). In a live test, a model
-  given only a name filled in the business's own number and address from its
-  prompt; now that is refused and the model is told to ask. Hold ids never pass
-  through the model: they stay on the server, tied to the call.
+  and the two-week horizon; a booking can be changed only after the caller says
+  its confirmation code. A phone number must have ten digits, and the caller must
+  actually have said them (a number read out over several turns counts); an
+  address needs at least one of its words in what the caller said. In live tests,
+  a model given only a name filled in the business's own number and address from
+  its prompt, and another recorded the business's town for a message; now these
+  are refused, and the model is told to ask. Hold ids, and the codes of bookings
+  found by phone number, never pass through the model: they stay on the server,
+  tied to the call.
 - **Code does the date arithmetic.** The prompt carries today's date in the
   business's time zone, so the model can turn "tomorrow" into a date. The tools
   hand back each window ready to say ("tomorrow, Wednesday the 9th, between 8 and
@@ -283,14 +298,15 @@ flowchart LR
 - **Phone numbers are read back digit by digit**, in groups, because callers
   pause mid-number and speech-to-text can drop digits; the read-back is where a
   wrong number gets caught.
-- **Emergencies don't book.** They get the safety advice and an urgent callback
-  (logged for now; a warm transfer to a person comes in phase 2).
+- **Emergencies don't book.** They get the safety advice in fixed words, then a
+  transfer to the on-call team (see [Real-call behavior](#real-call-behavior)).
 
 `tests/test_booking_flow.py` walks whole calls through the real flow, tool
 handlers, calendar and Gemini service, with the Gemini API replaced by a script so
 it runs without a key: a booking, a window taken by another caller between the
-offer and the hold, a reschedule, a cancellation, and an emergency in the middle
-of a booking. Each test then checks the calendar itself.
+offer and the hold, a reschedule and a cancellation (each after the code check),
+and an emergency in the middle of a booking. Each test then checks the calendar
+itself.
 
 **Flows and Gemini's retry layer.** Flows ships inside `pipecat-ai` 1.18 as
 `pipecat.flows` (the standalone `pipecat-ai-flows` package stops at `pipecat-ai`
@@ -313,16 +329,138 @@ The `booking` section of `data/business.yaml`, checked when the bot starts:
 | `lead_time_hours` | `2` | No window that starts sooner than this from now. |
 | `hold_minutes` | `5` | How long a picked window is held while the caller confirms. |
 
-**A known limit:** an existing booking is found by phone number and then read back
-by name and window, as decided for phase 1, because callers forget codes. Anyone
-who knows a customer's number can therefore cancel or move their visit. Asking for
-the confirmation code (or texting a link) before a cancellation is a phase 2
-candidate.
-
-Not in phase 1: confirmation texts or emails (the bot logs "a confirmation text
+Not yet built: confirmation texts or emails (the bot logs "a confirmation text
 would be sent here"), assigning technicians, holidays, and a Google Calendar
 backend. The bot talks to the calendar through a small `CalendarStore` interface,
 so another backend can replace SQLite without touching the conversation.
+
+## Real-call behavior
+
+A demo call goes: question, answer, question, answer. A real call has silences,
+coughs, people talking over the bot, numbers read out in pieces, and callers who
+want a person. Phase 2 handles these. Most of it is configuration of Pipecat's own
+user aggregator (`LLMUserAggregatorParams`), which decides when the caller's turn
+starts and ends; `receptionist/call.py` puts it together, and the tests run the
+same wiring with timed speech (`tests/test_real_call.py`).
+
+### Silence
+
+If the caller says nothing for 8 seconds after Riley finishes speaking, she asks
+"Are you still there?". She asks once more, then says "I haven't heard anything, so
+I'll end the call now. Please call back any time. Goodbye." and hangs up; anything
+the caller says starts the count over.
+
+Pipecat times the silence (its `UserIdleController`, set with `user_idle_timeout`).
+The timer runs only while it is the caller's turn: not while Riley speaks, not
+while the caller speaks, and not while a tool call is in progress. It starts again
+each time Riley finishes speaking, whether the words came from the LLM or were
+fixed text. The questions and the goodbye are fixed words, so a slow or failing LLM
+can't delay them. Tests check each of these, including that the silence isn't
+timed while the model is still answering a tool result.
+
+### Interruptions and noise
+
+The caller can talk over Riley at any time, and she stops (barge-in). But a cough,
+a door or a word the speech-to-text can't make out also cuts her off, and then
+there is nothing for the LLM to answer. Pipecat's empty-turn recovery
+(`EmptyUserTurnConfig`) runs the LLM once for such a turn; the bot's prompt has
+Riley pick up where she stopped, and repeat word for word anything the step's
+instructions quote (the read-back, a "just to confirm" question).
+
+Two settings make this quicker than Pipecat's defaults:
+
+- **A turn with no words ends after 2.5 s**, not 5 (`user_turn_stop_timeout`), so
+  the recovery comes sooner.
+- **Only speech, or a final transcript with words, starts a turn.** Pipecat's
+  fallback also starts one on an interim or empty transcript. Live, a late
+  transcript segment from Gemini (the trailing "please" of "can I talk to a real
+  person, please?") arrived 70 ms after the turn ended, cancelled Riley's reply,
+  and held an empty turn open for 5 s
+  ([pipecat#7306](https://github.com/pipecat-ai/pipecat/issues/7306)). A late
+  segment with words still reaches Riley, as a short second turn.
+
+### Transfer to a person
+
+A caller can ask for a person at any step (`transfer_to_human`). Riley also hands
+over in an emergency, after the safety advice, and when she has failed the caller
+twice in a row: a caller turn fails when a tool rejects what the model passed, or
+when every model attempt failed. On that second failure the hand-over replaces the
+apology.
+
+Riley says "Please hold while I connect you to our on-call team." The caller is
+muted from that moment, and the words are queued as uninterruptible speech
+(`TTSSpeakFrame` with `interruptible=False`), so talking over them doesn't cut
+them off. In the browser there is nobody to connect to, so she then says "In this
+demo the transfer ends here. On a phone line, this connects you to the on-call
+plumber." and the call ends. The reason and what the caller has said so far are
+logged for the person taking over. The on-call number is in `business.yaml`, for
+phase 3 to dial. Any window the caller was holding is released at once.
+
+### Checking the caller before a change
+
+A booking is still found by phone number, but anyone can know a customer's number.
+So before Riley says anything about the visit, or changes it, she asks for its
+confirmation code: the four characters she spelled out when it was booked. Callers
+say codes many ways ("K as in kilo, 7, P as in papa, 3", "kilo seven papa three",
+"kay seven pee three"), and all of them are understood; in "K as in kilo" the word
+"kilo" decides the letter, since speech-to-text gets it right more often than a
+lone "K". The codes of the bookings found never go into the model's prompt.
+
+A wrong code is read back for the caller to check. After three wrong codes, or if
+the caller doesn't have it, Riley offers to take a message for the office instead,
+and a new search in the same call doesn't give more tries.
+
+### Phone numbers and addresses across pauses
+
+People read numbers in groups, with a pause between: "five five five ... zero one
+four ... two two three three". Pipecat's Smart Turn model often judges each group
+a finished sentence, so a number arrived as three turns, each interrupting
+Riley's reply to the one before.
+
+In the steps that ask for a phone number, an address or a code, a second stop
+strategy (`DetailPauseStopStrategy`) now has to agree before the turn ends: the
+caller must have been quiet for 1.5 s. Pipecat ends a turn only when every stop
+strategy agrees, so a 0.6 s pause between groups no longer ends it. Elsewhere the
+strategy agrees at once, and turns end as before. Each node in the flow says
+whether it collects details, and the bot sets the pause when Flows enters the node
+(`on_node_entered`). The cost is about one second more before Riley answers in
+those steps.
+
+Measured with a scripted WebRTC caller reading "It's five five five, [0.6 s] zero
+one four, [0.6 s] two two three three.": one turn and one LLM request, with all ten
+digits in it.
+
+### Spelling the surname
+
+The read-back spells the surname letter by letter when it isn't one of the common
+ones with a single usual spelling, or when the caller corrected it: "Dana
+Whitfield, spelled W, H, I, T, F, I, E, L, D." Speech-to-text heard "Wheatfield" in
+an earlier call, and a caller notices that only if they hear the letters. It is
+fixed speech like the rest of the read-back.
+
+### Ending the call
+
+When the caller has nothing else, Riley says "Thanks for calling Northside
+Plumbing. Goodbye!" and hangs up (`end_call`). Every way a call ends (a goodbye,
+silence, a transfer) mutes the caller, says the last words in full, then ends the
+pipeline, which disconnects the browser and releases any held window.
+
+### Call handling settings
+
+The `call_handling` section of `data/business.yaml`, checked when the bot starts.
+Every line Riley says here is fixed text.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `silence.ask_after_secs` | `8` | Seconds of quiet, after Riley stops, before she asks. `0` turns it off. |
+| `silence.times` | `2` | How many times she asks before she hangs up. |
+| `silence.still_there`, `silence.goodbye` | (as above) | What she says. |
+| `transfer.number` | (required) | The on-call line a transfer goes to. Phase 3 dials it. |
+| `transfer.hold_message`, `transfer.demo_message` | (as above) | The protected "please hold", and the browser demo's explanation. |
+| `transfer.after_failed_turns` | `2` | Failed caller turns in a row before Riley hands over. `0` turns it off. |
+| `goodbye` | `Thanks for calling. Goodbye!` | Said when the caller is done. |
+| `code_attempts` | `3` | Wrong confirmation codes before Riley offers a message instead. |
+| `detail_pause_secs` | `1.5` | The pause that ends a turn while the caller gives a number, an address or a code. |
 
 ## Configuration
 
@@ -378,7 +516,7 @@ selection, defaults and missing keys) but nobody has run it here yet.
 | STT | `deepgram` | `DEEPGRAM_API_KEY` | `nova-3-general` | Not yet |
 | STT | `groq` | `GROQ_API_KEY` | `whisper-large-v3-turbo` | Not yet |
 | LLM | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.6-flash`, fallback `gemini-3.5-flash-lite` | Yes, in calls and smoke tests |
-| LLM | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Not yet |
+| LLM | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | One spoken call with a tool call (`transfer_to_human`), 2026-12-09 |
 | LLM | `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Not yet |
 | LLM | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` | Not yet |
 | LLM | `openai-compatible` | `OPENAI_COMPATIBLE_API_KEY` (optional) | none: set the server and model | Smoke test against Gemini's OpenAI-compatible endpoint (2026-12-08). Not yet against OpenRouter, Together, Fireworks, Ollama or vLLM. |
@@ -504,8 +642,9 @@ request:
 | Tool call that moves to a step where the model speaks next (start a booking, record details, or, in earlier runs, hold a window) | 2 | 2.0 to 3.1 s (6 turns) |
 | Tool call that moves to a step that opens with fixed words (the read-back after a hold; a booking or cancellation saved) | 1 | 0.7 to 1.1 s (5 turns) |
 
-Finding a booking and starting a cancellation or a move now open with fixed words
-too, so they also take one LLM request; they weren't measured after that change.
+Finding a booking, checking its code, and starting a cancellation or a move open
+with fixed words too, so they also take one LLM request. On 2026-12-09 they
+started speaking 0.8 to 1.2 s after the caller's turn (7 turns).
 
 That evening was a bad one: `gemini-3.6-flash` returned 429 on nearly every
 request, and `gemini-3.5-flash-lite` stalled past the 5 s timeout on about half.
@@ -513,6 +652,27 @@ Between 55 and 62 percent of turns in each call ended in the apology, and the
 scripted caller repeated its line, as a person would. Bookings, a reschedule and a
 cancellation still completed correctly, including one spoken booking over WebRTC
 (Gemini STT, Cartesia TTS) where the phone number arrived in three separate turns.
+
+**Real-call behavior** (2026-12-09, 11:58 to 12:15 UTC, free-tier Gemini,
+Gemini STT, Cartesia TTS; a scripted WebRTC caller speaking with a Piper voice, and
+scripted text calls):
+
+- **Silence:** "Are you still there?" started 8.4 to 8.7 s after Riley's previous
+  words ended (the 8 s timeout plus detecting the end of speech and the network).
+  After the goodbye, Pipecat took about 2 s to close the connection.
+- **Transfer:** "Please hold" started 5.3 to 7.7 s after the caller stopped
+  speaking with Gemini (4.8 s in one call with Groq). The trailing "please"
+  arrived as a second turn in all three Gemini runs, which costs about 2.5 s (see
+  [Interruptions and noise](#interruptions-and-noise)). Talking over "please hold"
+  didn't interrupt it.
+- **A number read with 0.6 s pauses** stayed one turn; Riley answered 2.9 to 3.2 s
+  after the caller stopped, about a second more than an ordinary turn.
+- **Scripted text calls:** a cancellation and a reschedule (each after the code
+  check), three wrong codes leading to a message, a booking, a transfer and an
+  emergency all went as designed. The median tool turn started speaking 0.9 to
+  1.7 s after the caller's turn. Free-tier Gemini was better than on 2026-12-08: 3 of 34 turns ended in the
+  apology. In one call two apologies came in a row, and Riley handed over to a
+  person as designed.
 
 The conclusion for now: free tiers are fine for building and testing the bot's
 logic, but not for dependable real-time calls. Cartesia fixes the voice. The LLM is
@@ -527,11 +687,12 @@ another provider (see [Providers](#providers-bring-your-own-key)).
   calendar, with holds and capacity checked inside one transaction, so two callers
   can never get the same place. The conversation runs as a Pipecat Flow. See
   [Booking](#booking).
-- **Phase 2: real-call behavior.** Prompts on silence and a polite hang-up,
-  recovery after interruptions and noise, turn-taking that waits while a caller
-  reads out a phone number, and a warm transfer to a human (emergencies first)
-  behind uninterruptible "please hold" speech.
-- **Phase 3: phone.** A real number through Twilio, with the same `bot.py`.
+- **Phase 2: real-call behavior (done).** Prompts on silence and a polite
+  hang-up, recovery after noise, turn-taking that waits while a caller reads out a
+  phone number, a code check before any change, and a transfer to a person behind
+  uninterruptible "please hold" speech. See [Real-call behavior](#real-call-behavior).
+- **Phase 3: phone (next).** A real number through Twilio, with the same call
+  wiring; the transfer then dials the on-call number.
 - **Phase 4: reliability.** Scripted and simulated-caller evals in CI, call logs
   with per-turn latency, and a demo recording.
 
@@ -543,8 +704,9 @@ uv run ruff check
 uv run ruff format --check
 ```
 
-The tests need no keys. The race tests take about 40 seconds of the run; to skip
-them while iterating, add `--deselect tests/test_calendar_race.py`.
+The tests need no keys. The race tests take about 40 seconds of the run, and the
+real-call tests (timed speech) about 90; to skip them while iterating, add
+`--deselect tests/test_calendar_race.py --deselect tests/test_real_call.py`.
 
 ## Third-party licenses
 
