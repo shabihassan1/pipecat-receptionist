@@ -35,7 +35,9 @@ here, in the bot, without changing Pipecat:
    it keeps failing, up to five minutes. When the cooldown ends, the main
    model is asked first again, and one good answer from it clears the record.
 4. If every attempt fails, the bot says a short fixed apology that takes the
-   blame, so the caller knows to repeat themselves.
+   blame, so the caller knows to repeat themselves. ``before_apology`` is
+   asked first: when the bot has failed the caller once too often, the call
+   is handed to a person instead, and their "please hold" replaces it.
 5. A failure after the first sentence was released ends the reply after the
    last complete sentence: the caller has heard something whole, and starting
    the answer again would be worse than stopping.
@@ -47,7 +49,7 @@ from __future__ import annotations
 
 import socket
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from google.api_core.exceptions import DeadlineExceeded
 from google.genai.errors import APIError, ClientError, ServerError
@@ -157,6 +159,9 @@ class ResilientGoogleLLMService(GoogleLLMService):
         self.last_reply_model: str | None = None
         # The per-attempt wait for the first chunk, as configured.
         self._attempt_timeout_secs = self._stream_idle_timeout_secs
+        # Called when every attempt failed, before the apology. Returns whether
+        # to say it; see the module docstring.
+        self.before_apology: Callable[[], Awaitable[bool]] | None = None
 
     def attempt_models(self) -> list[str]:
         """The models to try for the next request, in order."""
@@ -266,4 +271,5 @@ class ResilientGoogleLLMService(GoogleLLMService):
             ),
             exception=last_error,
         )
-        yield _text_chunk(self._apology)
+        if self.before_apology is None or await self.before_apology():
+            yield _text_chunk(self._apology)

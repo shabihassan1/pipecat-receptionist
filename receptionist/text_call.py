@@ -15,7 +15,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from pipecat.flows import FlowManager
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
@@ -29,19 +28,16 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
     TTSSpeakFrame,
 )
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
+from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.workers.runner import WorkerRunner
 
-from receptionist.booking.flow import BookingFlow
 from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
+from receptionist.call import build_call
 from receptionist.metrics import TTFBLogger
 
 
@@ -67,6 +63,8 @@ class Turn:
     llm_requests: int = 0
     # Time to first byte of each LLM request, in order.
     llm_ttfb: list[float] = field(default_factory=list)
+    # Fixed words spoken uninterruptibly (the last words of a call).
+    protected: list[str] = field(default_factory=list)
     first_text_secs: float | None = None
     first_audio_secs: float | None = None
     total_secs: float | None = None
@@ -139,6 +137,8 @@ class _TurnWatcher(FrameProcessor):
                 if turn.first_text_secs is None:
                     turn.first_text_secs = self.elapsed()
                 turn.reply += f"{frame.text} "
+                if not frame.interruptible:
+                    turn.protected.append(frame.text)
                 self._spoke = True
             elif isinstance(frame, LLMFullResponseEndFrame):
                 self._responses = max(0, self._responses - 1)
@@ -182,8 +182,21 @@ class SilentTTSService(TTSService):
         )
 
 
+class _Passthrough(FrameProcessor):
+    """Stands where the transport's input and output would be."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
 class TextCall:
-    """One call to the receptionist, in text. Use ``async with``."""
+    """One call to the receptionist, in text. Use ``async with``.
+
+    The call is put together by ``build_call``, as in ``bot.py``, so the flow,
+    the failure counting and the call ending are wired the same way. Only the
+    transport is missing: caller turns go straight into the context.
+    """
 
     def __init__(
         self,
@@ -200,32 +213,30 @@ class TextCall:
         self.calendar = calendar
         self.llm = llm
         self.call_id = call_id or uuid.uuid4().hex
-        self.flow = BookingFlow(business, calendar, self.call_id)
         self.turns: list[Turn] = []
         self._turn_timeout_secs = turn_timeout_secs
         self._watcher = _TurnWatcher(settle_secs)
         # A real voice's first audio is timed by a second watcher after the TTS.
         self._audio_watcher = _TurnWatcher(settle_secs) if tts else None
-        self.context = LLMContext()
-        self._aggregators = LLMContextAggregatorPair(self.context)
-        user, assistant = self._aggregators
-        processors: list[FrameProcessor] = [user, llm, self._watcher, tts or SilentTTSService()]
-        if self._audio_watcher is not None:
-            processors.append(self._audio_watcher)
-        processors.append(assistant)
         self.ttfb = TTFBLogger()
-        self.worker = PipelineWorker(
-            Pipeline(processors),
-            params=PipelineParams(enable_metrics=True),
+        self.call = build_call(
+            business,
+            calendar,
+            self.call_id,
+            llm=llm,
+            tts=tts or SilentTTSService(),
+            transport_input=_Passthrough(),
+            transport_output=self._audio_watcher or _Passthrough(),
+            after_llm=[self._watcher],
+            # Text turns skip turn detection, so the Smart Turn model isn't loaded.
+            stop_strategies=[SpeechTimeoutUserTurnStopStrategy()],
             observers=[self.ttfb],
             enable_rtvi=False,
         )
-        self.flow_manager = FlowManager(
-            worker=self.worker,
-            llm=llm,
-            context_aggregator=self._aggregators,
-            global_functions=self.flow.global_functions(),
-        )
+        self.flow = self.call.flow
+        self.context = self.call.context
+        self.worker = self.call.worker
+        self.flow_manager = self.call.flow_manager
         self._runner = WorkerRunner(handle_sigint=False)
         self._run_task: asyncio.Task | None = None
 
@@ -242,9 +253,15 @@ class TextCall:
         await self.flow_manager.initialize(self.flow.triage_node())
         return self
 
+    @property
+    def ended(self) -> bool:
+        """Whether Riley ended the call (a goodbye, a transfer)."""
+        return self._run_task is not None and self._run_task.done()
+
     async def __aexit__(self, *exc_info) -> None:
         await self.calendar.release(self.call_id)
-        await self.worker.queue_frame(EndFrame())
+        if not self.ended:
+            await self.worker.queue_frame(EndFrame())
         if self._run_task is not None:
             try:
                 await asyncio.wait_for(self._run_task, timeout=10)
@@ -266,6 +283,9 @@ class TextCall:
     async def say(self, text: str) -> Turn:
         """Send one caller turn and wait until the bot has finished answering it."""
         ttfb_before = len(self._llm_ttfb())
+        # The flow counts failed caller turns; the bot hears of each turn from the
+        # user aggregator, which text turns skip.
+        self.flow.caller_turn()
         turn = self._watcher.begin(text)
         if self._audio_watcher is not None:
             self._audio_watcher.begin(text)

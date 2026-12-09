@@ -12,23 +12,14 @@ import uuid
 from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.flows import FlowManager
-from pipecat.frames.frames import TTSSpeakFrame
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.workers.runner import WorkerRunner
 
-from receptionist.booking.flow import BookingFlow
 from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar, SQLiteCalendarStore
+from receptionist.call import build_call
 from receptionist.config import ConfigError, load_settings
 from receptionist.metrics import TTFBLogger
 from receptionist.prompts import build_system_prompt
@@ -51,59 +42,31 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
     # can confirm it.
     call_id = uuid.uuid4().hex
     calendar = AsyncCalendar(SQLiteCalendarStore(settings.booking_db, business.booking))
-    flow = BookingFlow(business, calendar, call_id)
 
-    stt = build_stt(settings)
-    llm = build_llm(settings, build_system_prompt(business, calendar.now()))
-    tts = build_tts(settings)
-
-    context = LLMContext()
-    aggregators = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
-    user_aggregator, assistant_aggregator = aggregators
-
-    pipeline = Pipeline(
-        [
-            transport.input(),
-            stt,
-            user_aggregator,  # VAD and turn detection live here
-            llm,
-            tts,
-            transport.output(),
-            assistant_aggregator,
-        ]
-    )
-
-    worker = PipelineWorker(
-        pipeline,
-        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    # The pipeline, the flow and the real-call behavior (silence, noise,
+    # transfers, pauses in phone numbers) are put together in
+    # receptionist/call.py, so the tests run exactly this wiring.
+    call = build_call(
+        business,
+        calendar,
+        call_id,
+        stt=build_stt(settings),
+        llm=build_llm(settings, build_system_prompt(business, calendar.now())),
+        tts=build_tts(settings),
+        transport=transport,
+        transport_input=transport.input(),
+        transport_output=transport.output(),
+        vad_analyzer=SileroVADAnalyzer(),  # VAD and turn detection live in the user aggregator
         observers=[TTFBLogger()],
-        idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        pipeline_idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
     )
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
-    await runner.add_workers(worker)
-
-    # The flow gives the LLM one step of the call at a time, with only that
-    # step's tools. See receptionist/booking/flow.py.
-    flow_manager = FlowManager(
-        worker=worker,
-        llm=llm,
-        context_aggregator=aggregators,
-        transport=transport,
-        global_functions=flow.global_functions(),
-    )
+    await runner.add_workers(call.worker)
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info("Caller connected")
-        # The greeting is fixed text, so it goes straight to TTS. The caller
-        # hears it in about a second instead of waiting on the LLM, and it is
-        # still added to the conversation context.
-        await worker.queue_frames([TTSSpeakFrame(business.greeting)])
-        # Triage waits for the caller: the greeting already asked how to help.
-        await flow_manager.initialize(flow.triage_node())
+        await call.start()
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
@@ -112,7 +75,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
         await calendar.release(call_id)
         await runner.cancel()
 
-    await runner.run()
+    try:
+        await runner.run()
+    finally:
+        # Riley can end the call herself (a goodbye, a transfer, silence); the
+        # hold goes back then too.
+        await calendar.release(call_id)
 
 
 async def bot(runner_args: RunnerArguments) -> None:

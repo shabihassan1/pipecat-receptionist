@@ -11,6 +11,7 @@ example to pick the first window that ``check_availability`` offered.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Callable
@@ -30,6 +31,8 @@ class Step:
     tool: str | None = None
     arguments: dict[str, Any] = field(default_factory=dict)
     error: BaseException | None = None
+    # Seconds the "model" takes before its first chunk.
+    delay: float = 0.0
 
 
 def say(text: str) -> Step:
@@ -46,6 +49,12 @@ def fail(error: BaseException) -> Step:
     return Step(error=error)
 
 
+def slowly(step: Step, secs: float) -> Step:
+    """The same response, after ``secs`` of thinking."""
+    step.delay = secs
+    return step
+
+
 @dataclass
 class Request:
     """What the model was sent: the tools it was offered, and the system instruction."""
@@ -53,6 +62,8 @@ class Request:
     tools: list[str]
     system_instruction: str
     model: str
+    # The conversation as the model saw it.
+    messages: list = field(default_factory=list)
 
 
 def last_tool_result(context: LLMContext) -> Any:
@@ -98,11 +109,14 @@ class ScriptedGemini:
                     names,
                     str(service._settings.system_instruction or ""),
                     str(service._settings.model),
+                    list(context.get_messages()),
                 )
             )
             if not script.steps:
                 raise AssertionError("the model was asked for more responses than scripted")
             step = script.steps.pop(0)
+            if step.delay:
+                await asyncio.sleep(step.delay)
             if step.error is not None:
                 raise step.error
             if step.text is not None:

@@ -8,10 +8,13 @@ leads::
 
     triage ─┬─ start_booking ──► issue ─► contact ─► offer ─► read back ─► wrap up
             │                                  (hold_slot)   (confirm_booking)
-            ├─ manage_booking ─► find ─► existing ─┬─ start_cancellation ─► confirm cancel
-            │                                      └─ start_reschedule ─► offer ─► read back
+            ├─ manage_booking ─► find ─► verify code ─► existing ─┬─ cancel ─► confirm
+            │                              │                      └─ move ─► offer ─► read back
+            │                              └─ no code / 3 wrong ─► take message
             ├─ take_message ───► callback ─► wrap up
-            └─ report_emergency (any node) ─► emergency callback ─► wrap up
+            └─ end_call ───────► goodbye (hang up)
+
+    from any node: transfer_to_human, report_emergency ─► transfer (hang up)
 
 ``confirm_booking`` exists only in the read-back node, which the call reaches
 only after the caller's details are recorded and a window is held. The model
@@ -19,12 +22,13 @@ still runs each step in its own words, so "actually, make it Wednesday" works.
 
 Never trust the model's arguments. Every handler validates what it is given:
 the window must be a real, bookable one; a phone number must have ten digits;
-a confirmation code must belong to a booking this call looked up. Hold ids
-never pass through the model at all: they stay in the flow's state.
+a confirmation code must be the one of the booking being changed. Hold ids,
+and the codes of bookings the caller looks up, never pass through the model:
+they stay in the flow's state.
 
-These are fast database calls, so they are ordinary (blocking) tool calls:
-the bot waits for the result before it speaks. They are not cancelled when the
-caller talks over the bot, so a booking is never left half-written.
+These are fast database calls, so the bot waits for each result before it
+speaks. They are not cancelled when the caller talks over the bot, so a
+booking is never left half-written.
 """
 
 from __future__ import annotations
@@ -38,12 +42,16 @@ from loguru import logger
 from pipecat.flows import FlowArgs, FlowManager, FlowsFunctionSchema, NodeConfig
 
 from receptionist.booking.speech import (
+    needs_spelling,
     normalize_phone,
+    normalize_spoken_code,
     say_day,
     say_phone,
     say_window,
     spell_code,
+    spell_word,
     spoken_digits,
+    surname,
 )
 from receptionist.business import Business
 from receptionist.calendar import (
@@ -58,16 +66,27 @@ from receptionist.calendar import (
     SlotTaken,
     SlotUnavailable,
 )
-from receptionist.calendar.codes import normalize_code
+from receptionist.ending import CallEnd
 from receptionist.prompts import build_system_prompt
+from receptionist.turns import DETAIL_STEP
 
 ANYTHING_ELSE = "Is there anything else I can help with?"
 
-TEXT_LIMITS = {"name": 60, "address": 120, "issue": 120}
+TEXT_LIMITS = {"name": 60, "address": 120, "issue": 120, "reason": 200}
 
 # Callers can't hold a list in their head: offer two or three windows at most.
 MAX_OPTIONS = 3
 PARTS_OF_DAY = ("morning", "afternoon", "any")
+
+# Said when a caller has used up their tries at the confirmation code.
+NO_MORE_TRIES = (
+    "I'm sorry, I can't match that code, so I can't change the visit on this call. I can "
+    "take a message, and the office will call you back. What's your name?"
+)
+NO_CODE = (
+    "No problem. I can't change a visit without its code, but I can take a message, and "
+    "the office will call you back. What's your name?"
+)
 
 Result = dict[str, Any]
 Handler = Callable[[FlowArgs, FlowManager], Awaitable[tuple[Result, NodeConfig | None]]]
@@ -75,22 +94,6 @@ Handler = Callable[[FlowArgs, FlowManager], Awaitable[tuple[Result, NodeConfig |
 
 def _task(text: str) -> list[dict[str, str]]:
     return [{"role": "developer", "content": text}]
-
-
-def _function(
-    name: str,
-    description: str,
-    handler: Handler,
-    properties: dict[str, Any] | None = None,
-    required: list[str] | None = None,
-) -> FlowsFunctionSchema:
-    return FlowsFunctionSchema(
-        name=name,
-        description=description,
-        properties=properties or {},
-        required=required or [],
-        handler=handler,
-    )
 
 
 def _letters_and_digits(text: str) -> str:
@@ -126,15 +129,26 @@ class BookingFlow:
     placed it.
     """
 
-    def __init__(self, business: Business, calendar: AsyncCalendar, call_id: str) -> None:
+    def __init__(
+        self,
+        business: Business,
+        calendar: AsyncCalendar,
+        call_id: str,
+        call_end: CallEnd | None = None,
+    ) -> None:
         self.business = business
         self.calendar = calendar
         self.call_id = call_id
+        # Ends the call (a goodbye, a transfer) and mutes the caller meanwhile.
+        self.call_end = call_end or CallEnd()
         # The flow manager's state, once a handler has run. See "State" below.
         self._state: dict[str, Any] = {}
         # Saving handlers run one at a time, and each saves at most once; see _once.
         self._saving = asyncio.Lock()
         self._saved: dict[str, tuple[Result, NodeConfig | None]] = {}
+        # Caller turns in a row that Riley couldn't handle; see "Failures" below.
+        self.failed_turns = 0
+        self._this_turn_failed = False
 
     # --- Shared helpers ------------------------------------------------------
 
@@ -150,6 +164,31 @@ class BookingFlow:
     def _option(self, open_slot: OpenSlot) -> Result:
         return {"slot_id": open_slot.slot.key, "say": self._say(open_slot.slot)}
 
+    def _tool(
+        self,
+        name: str,
+        description: str,
+        handler: Handler,
+        properties: dict[str, Any] | None = None,
+        required: list[str] | None = None,
+        *,
+        counts_failures: bool = True,
+    ) -> FlowsFunctionSchema:
+        """A tool for the model. Its errors count as Riley failing the caller.
+
+        ``counts_failures=False`` is for a tool whose errors have a limit of
+        their own: a wrong confirmation code gets three tries.
+        """
+        if counts_failures:
+            handler = self._counting_failures(handler)
+        return FlowsFunctionSchema(
+            name=name,
+            description=description,
+            properties=properties or {},
+            required=required or [],
+            handler=handler,
+        )
+
     def _node(
         self,
         name: str,
@@ -158,11 +197,16 @@ class BookingFlow:
         *,
         respond_immediately: bool = True,
         say: str | None = None,
+        details: bool = False,
     ) -> NodeConfig:
         """A node with the receptionist's role and the date as of now.
 
         The role goes in as the system instruction on every node, so the date
         in it stays current and every node sees the business facts.
+
+        ``details=True`` marks a step where the caller gives a phone number, an
+        address or a code: the bot waits out longer pauses there before it
+        takes the caller's turn as finished (see ``receptionist/turns.py``).
         """
         node = NodeConfig(
             name=name,
@@ -170,6 +214,7 @@ class BookingFlow:
             task_messages=_task(task),
             functions=functions,
             respond_immediately=respond_immediately,
+            metadata={DETAIL_STEP: details},
         )
         if say:
             # Spoken as fixed text on entering the node, before (or instead
@@ -178,7 +223,13 @@ class BookingFlow:
         return node
 
     def _spoken_node(
-        self, name: str, said: str, task: str, functions: list[FlowsFunctionSchema]
+        self,
+        name: str,
+        said: str,
+        task: str,
+        functions: list[FlowsFunctionSchema],
+        *,
+        details: bool = False,
     ) -> NodeConfig:
         """A node that opens with fixed words, then lets the LLM handle the answer.
 
@@ -195,26 +246,70 @@ class BookingFlow:
             functions,
             respond_immediately=False,
             say=said,
+            details=details,
         )
 
+    def _ending_node(self, name: str, lines: list[str], reason: str) -> NodeConfig:
+        """The last node of a call: say ``lines`` in full, then hang up.
+
+        The words are queued by a "function" action, which Flows runs once
+        the node's context has gone through the pipeline, so they come after
+        anything already queued. ``CallEnd`` mutes the caller and makes the
+        words uninterruptible; see ``receptionist/ending.py``.
+        """
+        node = self._node(
+            name,
+            "The call is ending and the caller has heard the last words. Say nothing more.",
+            [],
+            respond_immediately=False,
+        )
+        node["pre_actions"] = [
+            {"type": "function", "handler": self._end_call, "lines": lines, "reason": reason}
+        ]
+        return node
+
+    async def _end_call(self, action: dict[str, Any], fm: FlowManager) -> None:
+        await self.call_end.end(fm.worker, action["lines"], action["reason"])
+
     def global_functions(self) -> list[FlowsFunctionSchema]:
-        """Tools available in every node: an emergency can come up at any step."""
-        return [
-            _function(
-                "report_emergency",
-                "The caller describes an emergency from the business's emergency list "
-                "(for example a burst pipe that won't shut off, or sewage backing up). "
-                "Call this at once, whatever else is going on.",
-                self.report_emergency,
+        """Tools in every node: a caller can ask for a person, or have an emergency, any time."""
+        tools = [
+            self._tool(
+                "transfer_to_human",
+                "Transfer the call to a person on the team. Call this when the caller asks "
+                "for a person (a human, a plumber, the office, someone else), or when you "
+                "have tried twice and still can't help.",
+                self.transfer_to_human,
+                {
+                    "reason": {
+                        "type": "string",
+                        "description": "What the caller needs, in a few words, for the person "
+                        "taking the call.",
+                    }
+                },
+                ["reason"],
             )
         ]
+        if self.business.emergency.available:
+            tools.append(
+                self._tool(
+                    "report_emergency",
+                    "The caller describes an emergency from the business's emergency list "
+                    "(for example a burst pipe that won't shut off, or sewage backing up). "
+                    "Call this at once, whatever else is going on. It gives the safety "
+                    "advice and transfers the caller to the on-call team.",
+                    self.report_emergency,
+                    {"what": {"type": "string", "description": "The emergency in a few words."}},
+                )
+            )
+        return tools
 
     # --- Nodes -----------------------------------------------------------------
 
     def _menu(self) -> list[FlowsFunctionSchema]:
         """What a caller can start from triage, and again from wrap-up."""
         return [
-            _function(
+            self._tool(
                 "start_booking",
                 "The caller wants a plumber to visit: book a new appointment.",
                 self.start_booking,
@@ -226,16 +321,21 @@ class BookingFlow:
                     }
                 },
             ),
-            _function(
+            self._tool(
                 "manage_booking",
                 "The caller wants to check, reschedule, move or cancel a visit they already "
                 "booked.",
                 self.manage_booking,
             ),
-            _function(
+            self._tool(
                 "take_message",
                 "The caller wants a callback, or asks for something you can't help with.",
                 self.take_message,
+            ),
+            self._tool(
+                "end_call",
+                "The caller has nothing else and is saying goodbye: say goodbye and hang up.",
+                self.end_call,
             ),
         ]
 
@@ -246,7 +346,7 @@ class BookingFlow:
             "Find out what the caller needs. Answer questions about the business from the "
             "facts. To book a visit, call start_booking. To check, change or cancel an "
             "existing visit, call manage_booking. For a callback or anything you can't help "
-            "with, call take_message.",
+            "with, call take_message. When the caller is done, call end_call.",
             self._menu(),
             respond_immediately=False,
         )
@@ -262,13 +362,13 @@ class BookingFlow:
                 "wrap_up",
                 f"{announce} {ANYTHING_ELSE}",
                 "Don't repeat it unless they ask. If they need anything else, use the tools as "
-                "in the rest of the call. If not, say a short goodbye.",
+                "in the rest of the call. If not, call end_call.",
                 self._menu(),
             )
         return self._node(
             "wrap_up",
             f"{outcome} Then ask if there is anything else. If there is, use the tools as "
-            "in the rest of the call. If not, say a short goodbye.",
+            "in the rest of the call. If not, call end_call.",
             self._menu(),
         )
 
@@ -278,7 +378,7 @@ class BookingFlow:
             "Ask what the problem is, in one short question. When the caller has described "
             "it, call record_issue with a few-word summary.",
             [
-                _function(
+                self._tool(
                     "record_issue",
                     "Record what the visit is for.",
                     self.record_issue,
@@ -295,7 +395,7 @@ class BookingFlow:
             "asking for one at a time. Then call record_contact_details. If it reports a "
             "problem with a detail, ask for that detail again.",
             [
-                _function(
+                self._tool(
                     "record_contact_details",
                     "Record who the visit is for and where.",
                     self.record_contact_details,
@@ -310,11 +410,12 @@ class BookingFlow:
                     ["name", "phone", "address"],
                 )
             ],
+            details=True,
         )
 
     def _availability_functions(self) -> list[FlowsFunctionSchema]:
         return [
-            _function(
+            self._tool(
                 "check_availability",
                 "Find open arrival windows. Returns up to three, each with a slot_id and the "
                 "words to say it.",
@@ -332,7 +433,7 @@ class BookingFlow:
                     },
                 },
             ),
-            _function(
+            self._tool(
                 "hold_slot",
                 "Reserve the window the caller picked, while you read the details back.",
                 self.hold_slot,
@@ -357,23 +458,37 @@ class BookingFlow:
             self._availability_functions(),
         )
 
+    def _spoken_name(self, booking: dict[str, str]) -> str:
+        """The name for the read-back, with an unusual or corrected surname spelled out.
+
+        "Dana Whitfield, spelled W, H, I, T, F, I, E, L, D." Speech-to-text gets
+        uncommon names wrong (a live call heard "Wheatfield"), and the caller
+        only notices if they hear the letters. A common surname such as Smith
+        isn't spelled, which keeps the read-back short.
+        """
+        name = booking["name"]
+        last = surname(name)
+        if booking.get("name_corrected") or needs_spelling(last):
+            return f"{name}, spelled {spell_word(last)}"
+        return name
+
     def read_back_node(self) -> NodeConfig:
         booking, hold = self._booking(), self._hold()
         return self._spoken_node(
             "read_back",
-            f"Let me read that back. {booking['name']}, phone {booking['phone_spoken']}, at "
-            f"{booking['address']}, for {booking.get('issue', 'a visit')}, {hold['window']}. "
-            "Is that all correct?",
+            f"Let me read that back. {self._spoken_name(booking)}. Phone "
+            f"{booking['phone_spoken']}, at {booking['address']}, for "
+            f"{booking.get('issue', 'a visit')}, {hold['window']}. Is that all correct?",
             "Only when the caller clearly says it is all correct, call confirm_booking; if "
             "the answer is unclear, ask again. If a detail is wrong, call correct_details "
             "with the corrected detail. If they want another time, call choose_different_time.",
             [
-                _function(
+                self._tool(
                     "confirm_booking",
                     "The caller confirmed the details read back: book the visit.",
                     self.confirm_booking,
                 ),
-                _function(
+                self._tool(
                     "correct_details",
                     "Change a detail the caller corrected. Pass only what changed.",
                     self.correct_details,
@@ -389,7 +504,7 @@ class BookingFlow:
         )
 
     def _different_time_function(self) -> FlowsFunctionSchema:
-        return _function(
+        return self._tool(
             "choose_different_time",
             "The caller wants a different window.",
             self.choose_different_time,
@@ -401,7 +516,7 @@ class BookingFlow:
             "Ask for the phone number the visit was booked under, then call find_booking. "
             "If nothing is found, read the number back and ask the caller to check it.",
             [
-                _function(
+                self._tool(
                     "find_booking",
                     "Look up upcoming visits booked under a phone number.",
                     self.find_booking,
@@ -409,41 +524,71 @@ class BookingFlow:
                     ["phone"],
                 )
             ],
+            details=True,
+        )
+
+    def verify_node(self) -> NodeConfig:
+        """Ask for the confirmation code before saying anything about the visit.
+
+        Anyone can know a customer's phone number. The code was only ever
+        told to whoever booked, so it is what shows the caller may change the
+        visit. Until it matches, Riley doesn't read out the visit's name or
+        time either, and the codes stay out of the model's prompt.
+        """
+        count = len(self._state.get("found", {}))
+        found = "a visit" if count == 1 else f"{count} visits"
+        return self._spoken_node(
+            "verify_code",
+            f"I found {found} booked under that number. To make changes, I need the "
+            "confirmation code: the four letters and numbers we gave you when you booked. "
+            "What is it?",
+            "When the caller says the code, call verify_code with it as they said it, letters "
+            "and digits (for example 'K as in kilo, 7, P, 3'). If verify_code says it doesn't "
+            "match, read back what it heard and ask the caller to check. If the caller doesn't "
+            "have the code, or would rather not give it, call no_code.",
+            [
+                self._tool(
+                    "verify_code",
+                    "Check the confirmation code the caller said.",
+                    self.verify_code,
+                    {"code": {"type": "string", "description": "The code as the caller said it."}},
+                    ["code"],
+                    counts_failures=False,
+                ),
+                self._tool(
+                    "no_code",
+                    "The caller doesn't have the code: offer to take a message instead.",
+                    self.no_code,
+                ),
+            ],
+            details=True,
         )
 
     def existing_node(self) -> NodeConfig:
-        found = list(self._state_value("found").values())
-        if len(found) == 1:
-            said = (
-                f"I found a visit for {found[0]['name']} {found[0]['window']}. Would you like "
-                "to move it, or cancel it?"
-            )
-        else:
-            visits = "; and ".join(f"{b['window']}, for {b['name']}" for b in found)
-            said = f"I found {len(found)} visits under that number: {visits}. Which one is it?"
-        codes = "; ".join(f"{b['window']}: confirmation code {b['code']}" for b in found)
+        selected = self._selected()
         return self._spoken_node(
             "existing_booking",
-            said,
-            f"The visits and their codes: {codes}. To cancel one, call start_cancellation; to "
-            "move one, call start_reschedule. If none is the caller's, offer to take a message.",
+            f"Thanks, that matches. Your visit is {selected['window']}, for "
+            f"{selected['name']}. Would you like to move it, or cancel it?",
+            "To cancel it, call start_cancellation; to move it, call start_reschedule. If "
+            "the caller only wanted to check it, call keep_booking.",
             [
-                _function(
+                self._tool(
                     "start_cancellation",
                     "The caller wants to cancel this visit. Asks them to confirm first.",
                     self.start_cancellation,
-                    {"confirmation_code": {"type": "string"}},
-                    ["confirmation_code"],
                 ),
-                _function(
+                self._tool(
                     "start_reschedule",
                     "The caller wants to move this visit to another window.",
                     self.start_reschedule,
-                    {"confirmation_code": {"type": "string"}},
-                    ["confirmation_code"],
                 ),
+                self._keep_booking_function(),
             ],
         )
+
+    def _keep_booking_function(self) -> FlowsFunctionSchema:
+        return self._tool("keep_booking", "The caller wants to keep the visit.", self.keep_booking)
 
     def confirm_cancel_node(self) -> NodeConfig:
         selected = self._selected()
@@ -452,12 +597,12 @@ class BookingFlow:
             f"Just to confirm, you'd like to cancel your visit {selected['window']}?",
             "If the caller clearly says yes, call confirm_cancellation. If not, call keep_booking.",
             [
-                _function(
+                self._tool(
                     "confirm_cancellation",
                     "The caller confirmed: cancel the visit.",
                     self.confirm_cancellation,
                 ),
-                _function("keep_booking", "The caller wants to keep the visit.", self.keep_booking),
+                self._keep_booking_function(),
             ],
         )
 
@@ -470,47 +615,55 @@ class BookingFlow:
             "time, call choose_different_time. If they'd rather keep the visit as it was, call "
             "keep_booking.",
             [
-                _function(
+                self._tool(
                     "confirm_reschedule",
                     "The caller confirmed: move the visit.",
                     self.confirm_reschedule,
                 ),
                 self._different_time_function(),
-                _function("keep_booking", "The caller wants to keep the visit.", self.keep_booking),
+                self._keep_booking_function(),
             ],
         )
 
-    def callback_node(self, urgent: bool) -> NodeConfig:
-        emergency = self.business.emergency
-        if urgent:
-            task = (
-                "This is an emergency. First give the safety advice in one or two sentences: "
-                f"{emergency.caller_safety} Then get the caller's name, phone number and "
-                "address, one at a time, for an urgent callback. Then call record_callback."
-            )
-        else:
-            task = (
-                "Take a message: get the caller's name, phone number, address or town, and "
-                "what it is about, one at a time. Then call record_callback."
-            )
-        return self._node(
-            "emergency" if urgent else "take_message",
-            task,
-            [
-                _function(
-                    "record_callback",
-                    "Record the callback request for the office.",
-                    self.record_callback_urgent if urgent else self.record_callback,
-                    {
-                        "name": {"type": "string"},
-                        "phone": {"type": "string", "description": "Phone number, all digits."},
-                        "address": {"type": "string"},
-                        "reason": {"type": "string", "description": "What it is about."},
-                    },
-                    ["name", "phone"],
-                )
-            ],
+    def callback_node(self, said: str | None = None) -> NodeConfig:
+        """Take a message for a callback. ``said`` opens it with fixed words."""
+        task = (
+            "Take a message: get the caller's name, phone number, address or town, and "
+            "what it is about, one at a time. Then call record_callback."
         )
+        functions = [
+            self._tool(
+                "record_callback",
+                "Record the callback request for the office.",
+                self.record_callback,
+                {
+                    "name": {"type": "string"},
+                    "phone": {"type": "string", "description": "Phone number, all digits."},
+                    "address": {"type": "string"},
+                    "reason": {"type": "string", "description": "What it is about."},
+                },
+                ["name", "phone"],
+            )
+        ]
+        if said:
+            return self._spoken_node("take_message", said, task, functions, details=True)
+        return self._node("take_message", task, functions, details=True)
+
+    def transfer_node(self, *, emergency: bool = False) -> NodeConfig:
+        """Hand the caller to a person: protected "please hold" words, then hang up.
+
+        On a phone line (phase 3), the call would be connected to the on-call
+        number here. The browser has nobody to connect to, so Riley says what
+        would happen and the call ends.
+        """
+        transfer = self.business.calls.transfer
+        lines = [transfer.hold_message, transfer.demo_message]
+        if emergency and self.business.emergency.caller_safety:
+            lines.insert(0, " ".join(self.business.emergency.caller_safety.split()))
+        return self._ending_node("transfer", lines, "transfer")
+
+    def goodbye_node(self) -> NodeConfig:
+        return self._ending_node("goodbye", [self.business.calls.goodbye], "goodbye")
 
     # --- State -------------------------------------------------------------------
     #
@@ -520,9 +673,6 @@ class BookingFlow:
 
     def _bind(self, flow_manager: FlowManager) -> None:
         self._state = flow_manager.state
-
-    def _state_value(self, key: str) -> Any:
-        return self._state[key]
 
     def _booking(self) -> dict[str, str]:
         return self._state.setdefault("booking", {})
@@ -535,6 +685,55 @@ class BookingFlow:
 
     def _is_rescheduling(self) -> bool:
         return self._state.get("mode") == "reschedule"
+
+    # --- Failures ------------------------------------------------------------------
+    #
+    # If Riley can't handle what the caller says twice in a row, a person
+    # should. A caller turn fails when a tool rejects what the model passed
+    # (a phone number without ten digits, a window that wasn't offered) or
+    # when every model attempt failed and the caller heard the apology. The
+    # count is per caller turn: a turn with a rejected tool call and then a
+    # re-ask counts once, and a turn that goes fine starts the count over.
+
+    def caller_turn(self) -> None:
+        """Call at the end of each caller turn that had words in it."""
+        if not self._this_turn_failed:
+            self.failed_turns = 0
+        self._this_turn_failed = False
+
+    def note_failure(self, what: str) -> bool:
+        """Count a failure in this turn. True if it's time to hand over to a person."""
+        if not self._this_turn_failed:
+            self._this_turn_failed = True
+            self.failed_turns += 1
+            logger.info(f"Failed caller turn {self.failed_turns} in a row: {what}")
+        limit = self.business.calls.transfer.after_failed_turns
+        return bool(limit) and self.failed_turns >= limit and not self.call_end.ending
+
+    def _counting_failures(self, handler: Handler) -> Handler:
+        async def run(args: FlowArgs, fm: FlowManager) -> tuple[Result, NodeConfig | None]:
+            result, node = await handler(args, fm)
+            if node is None and "error" in result and self.note_failure(str(result["error"])):
+                node = await self.transfer(fm, f"couldn't help: {result['error']}")
+                return {"status": "transferring"}, node
+            return result, node
+
+        return run
+
+    async def transfer(self, fm: FlowManager, reason: str, *, emergency=False) -> NodeConfig:
+        """Record why the caller is handed over, free any held window, and return the node."""
+        self._bind(fm)
+        # A window this call was holding goes back at once: nobody will confirm it.
+        await self.calendar.release(self.call_id)
+        self._state.pop("hold", None)
+        number = self.business.calls.transfer.number
+        self._state["transfer"] = {"reason": reason, "to": number}
+        # What the person taking the call would be told. Phase 3 can say it
+        # to them, or text it, before the caller is connected.
+        booking = self._booking()
+        known = ", ".join(f"{k} {booking[k]}" for k in ("name", "phone", "address") if k in booking)
+        logger.info(f"Transferring to {number}: {reason}. Known so far: {known or 'nothing'}")
+        return self.transfer_node(emergency=emergency)
 
     # --- Handlers: triage --------------------------------------------------------
 
@@ -549,17 +748,28 @@ class BookingFlow:
 
     async def manage_booking(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
+        if self._code_attempts_left() <= 0:
+            # This call has used up its tries: a new search doesn't give more.
+            return {"status": "taking a message"}, self.callback_node(NO_MORE_TRIES)
         return {"status": "looking up a booking"}, self.find_node()
 
     async def take_message(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        return {"status": "taking a message"}, self.callback_node(urgent=False)
+        return {"status": "taking a message"}, self.callback_node()
+
+    async def end_call(self, args: FlowArgs, fm: FlowManager):
+        self._bind(fm)
+        await self.calendar.release(self.call_id)
+        return {"status": "ending the call"}, self.goodbye_node()
+
+    async def transfer_to_human(self, args: FlowArgs, fm: FlowManager):
+        reason = _text(args, "reason", TEXT_LIMITS["reason"]) or "the caller asked for a person"
+        return {"status": "transferring"}, await self.transfer(fm, reason)
 
     async def report_emergency(self, args: FlowArgs, fm: FlowManager):
-        self._bind(fm)
-        # Hand back any window this call was holding: an emergency won't wait for it.
-        await self.calendar.release(self.call_id)
-        return {"status": "emergency"}, self.callback_node(urgent=True)
+        what = _text(args, "what", TEXT_LIMITS["reason"]) or "not described"
+        node = await self.transfer(fm, f"emergency: {what}", emergency=True)
+        return {"status": "transferring"}, node
 
     # --- Handlers: a new booking -------------------------------------------------
 
@@ -745,7 +955,11 @@ class BookingFlow:
             return {"error": "; ".join(problems)}, None
         if not details:
             return {"error": "Nothing to change was given."}, None
-        self._booking().update(details)
+        booking = self._booking()
+        if "name" in details and details["name"] != booking.get("name"):
+            # A name the caller had to correct was misheard once: spell it back.
+            details["name_corrected"] = "yes"
+        booking.update(details)
         # Re-enter the read-back with the corrected details, so it reads them back.
         return {"status": "updated"}, self.read_back_node()
 
@@ -812,7 +1026,7 @@ class BookingFlow:
         self._state["appointment"] = {"code": appointment.confirmation, "window": window}
         logger.info(
             f"Booked {appointment.confirmation} for {window}. "
-            "A confirmation text would be sent here (not in phase 1)."
+            "A confirmation text would be sent here (not built yet)."
         )
         return {
             "status": "booked",
@@ -835,8 +1049,8 @@ class BookingFlow:
         appointments = await self.calendar.find(phone)
         if not appointments:
             return {"found": 0, "searched": say_phone(phone)}, None
-        # Remember what was found: later steps accept only these codes, so the
-        # model can't cancel or move a visit this caller didn't look up.
+        # Remember what was found, codes included. The codes never go to the
+        # model: the caller has to say one (verify_code).
         self._state["found"] = {
             a.confirmation: {
                 "id": a.id,
@@ -847,24 +1061,52 @@ class BookingFlow:
             }
             for a in appointments
         }
-        return {"found": len(appointments)}, self.existing_node()
+        self._state.pop("selected", None)
+        return {"found": len(appointments)}, self.verify_node()
 
-    def _select(self, args: FlowArgs) -> str | None:
-        code = normalize_code(_text(args, "confirmation_code"))
+    def _code_attempts_left(self) -> int:
+        return self.business.calls.code_attempts - self._state.get("wrong_codes", 0)
+
+    async def verify_code(self, args: FlowArgs, fm: FlowManager):
+        """Accept the code of one of the visits found, or count a wrong one.
+
+        Someone without the code could otherwise guess. There are about
+        234,000 codes, but nothing would stop a thousand tries. So each call
+        gets ``code_attempts`` tries (3 by default); after the last one, Riley
+        stops asking and offers to take a message for the office.
+        """
+        self._bind(fm)
         found = self._state.get("found", {})
+        if not found:
+            return {"error": "No visit has been looked up yet."}, self.find_node()
+        if self._code_attempts_left() <= 0:
+            return {"status": "not verified"}, self.callback_node(NO_MORE_TRIES)
+        code = normalize_spoken_code(_text(args, "code", 80))
+        if not code:
+            return {"error": "No code was given. Ask the caller for it."}, None
         if code in found:
             self._state["selected"] = code
-            return code
-        # With one booking found, a garbled code can only mean that one.
-        if len(found) == 1:
-            self._state["selected"] = next(iter(found))
-            return self._state["selected"]
-        return None
+            return {"status": "verified"}, self.existing_node()
+
+        self._state["wrong_codes"] = self._state.get("wrong_codes", 0) + 1
+        left = self._code_attempts_left()
+        logger.info(f"Wrong confirmation code ({left} tries left)")
+        if left <= 0:
+            return {"status": "not verified"}, self.callback_node(NO_MORE_TRIES)
+        tries = "1 try" if left == 1 else f"{left} tries"
+        return {
+            "error": f"The code {spell_code(code)} doesn't match. Read it back and ask the "
+            f"caller to check it. {tries} left.",
+        }, None
+
+    async def no_code(self, args: FlowArgs, fm: FlowManager):
+        self._bind(fm)
+        return {"status": "taking a message"}, self.callback_node(NO_CODE)
 
     async def start_cancellation(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        if self._select(args) is None:
-            return {"error": "That code isn't one of the visits found. Ask which one."}, None
+        if "selected" not in self._state:
+            return {"error": "The caller's code hasn't been checked."}, self.verify_node()
         return {"status": "confirming"}, self.confirm_cancel_node()
 
     async def confirm_cancellation(self, args: FlowArgs, fm: FlowManager):
@@ -894,8 +1136,8 @@ class BookingFlow:
 
     async def start_reschedule(self, args: FlowArgs, fm: FlowManager):
         self._bind(fm)
-        if self._select(args) is None:
-            return {"error": "That code isn't one of the visits found. Ask which one."}, None
+        if "selected" not in self._state:
+            return {"error": "The caller's code hasn't been checked."}, self.verify_node()
         self._state["mode"] = "reschedule"
         return {"status": "choosing a new window"}, self.offer_node()
 
@@ -941,36 +1183,23 @@ class BookingFlow:
             f"{spell_code(moved.confirmation)}."
         )
 
-    # --- Handlers: messages and emergencies ---------------------------------------
+    # --- Handlers: messages ---------------------------------------------------------
 
-    async def _record_callback(self, args: FlowArgs, fm: FlowManager, urgent: bool):
+    async def record_callback(self, args: FlowArgs, fm: FlowManager):
+        self._bind(fm)
         details, problems = self._validated_details(args, fm, partial=True)
         name = details.get("name")
         if not name or "phone" not in details:
             problems.append("a name and a ten-digit phone number are needed")
         if problems:
             return {"error": "; ".join(problems)}, None
-        reason = _text(args, "reason", 500) or ("emergency" if urgent else "")
-        # Phase 1 logs the request; sending it to the office (SMS, email, a
-        # page to the on-call technician) is out of scope.
+        reason = _text(args, "reason", TEXT_LIMITS["reason"])
+        # The request is logged. Sending it to the office (a text, an email)
+        # is not built yet.
         logger.info(
-            f"{'URGENT callback' if urgent else 'Callback'} requested: {name}, "
-            f"{details['phone']}, {details.get('address', '')}: {reason}"
+            f"Callback requested: {name}, {details['phone']}, {details.get('address', '')}: "
+            f"{reason}"
         )
-        if urgent:
-            announce = (
-                "The on-call technician will call you right back. If anyone is in danger, call 911."
-            )
-        else:
-            announce = "I've passed your message on, and the office will call you back."
         return {"status": "recorded", "phone_digits": details["phone_spoken"]}, self.wrap_up_node(
-            announce=announce
+            announce="I've passed your message on, and the office will call you back."
         )
-
-    async def record_callback(self, args: FlowArgs, fm: FlowManager):
-        self._bind(fm)
-        return await self._record_callback(args, fm, urgent=False)
-
-    async def record_callback_urgent(self, args: FlowArgs, fm: FlowManager):
-        self._bind(fm)
-        return await self._record_callback(args, fm, urgent=True)

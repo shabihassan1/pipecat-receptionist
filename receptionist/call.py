@@ -1,0 +1,213 @@
+"""One call, put together: the pipeline, the flow, and the real-call behavior.
+
+``bot.py`` builds a call around the browser transport; the tests build the
+same call around a fake transport, so they exercise this exact wiring::
+
+    transport in → STT → user aggregator → LLM → TTS → transport out → assistant aggregator
+                         (turns, idle,
+                          noise, mute)
+
+Most of phase 2 lives in the user aggregator's settings
+(``LLMUserAggregatorParams``), which decide when the caller's turn starts and
+ends and what happens around it:
+
+- ``user_idle_timeout`` and ``on_user_turn_idle``: silence (``silence.py``).
+- ``empty_user_turn``: a cough or noise that cut Riley off (below).
+- ``user_mute_strategies``: the caller is muted while the call ends (``ending.py``).
+- ``user_turn_strategies``: Smart Turn, plus longer pauses while the caller
+  gives a phone number, an address or a code (``turns.py``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from loguru import logger
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer
+from pipecat.flows import FlowManager, NodeEntered
+from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.observers.base_observer import BaseObserver
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregator,
+    LLMUserAggregatorParams,
+)
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.llm_service import LLMService
+from pipecat.services.tts_service import TTSService
+from pipecat.transports.base_transport import BaseTransport
+from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
+from pipecat.turns.user_start import BaseUserTurnStartStrategy
+from pipecat.turns.user_stop import BaseUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import (
+    UserTurnStrategies,
+    default_user_turn_stop_strategies,
+)
+
+from receptionist.booking.flow import BookingFlow
+from receptionist.business import Business
+from receptionist.calendar import AsyncCalendar
+from receptionist.ending import CallEnd
+from receptionist.resilience import ResilientGoogleLLMService
+from receptionist.silence import SilenceWatch
+from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy
+
+# What the LLM is told when a sound with no words (a cough, a door, a word the
+# speech-to-text couldn't make out) cut Riley off. Pipecat's own default asks
+# the caller to repeat; this one also has Riley finish what she was saying,
+# since a cough usually wasn't meant to stop her. Fixed words matter most: the
+# read-back and the "just to confirm" questions are quoted in the step's
+# instructions, so Riley can say them again exactly.
+INTERRUPTED_BY_NOISE = (
+    "A sound with no words just cut off what you were saying: probably a cough or "
+    "background noise. The conversation only includes the part the caller heard, which "
+    "may be none of it. Pick up where you were cut off in one short sentence, and end with "
+    "your question if you had one. If the instructions quote words you just said to the "
+    "caller, say those words again exactly. Don't mention the noise."
+)
+
+
+@dataclass
+class Call:
+    """The parts of one call that the bot and the tests need to reach."""
+
+    business: Business
+    worker: PipelineWorker
+    flow: BookingFlow
+    flow_manager: FlowManager
+    context: LLMContext
+    user_aggregator: LLMUserAggregator
+    call_end: CallEnd
+    silence: SilenceWatch
+    detail_pauses: DetailPauseStopStrategy
+
+    async def start(self) -> None:
+        """Greet the caller and start the flow at triage.
+
+        The greeting is fixed text, so it goes straight to TTS. The caller hears
+        it in about a second instead of waiting on the LLM, and it is still
+        added to the conversation context. Triage then waits for the caller.
+        """
+        await self.worker.queue_frames([TTSSpeakFrame(self.business.greeting)])
+        await self.flow_manager.initialize(self.flow.triage_node())
+
+
+def build_call(
+    business: Business,
+    calendar: AsyncCalendar,
+    call_id: str,
+    *,
+    llm: LLMService,
+    tts: TTSService,
+    transport_input: FrameProcessor,
+    transport_output: FrameProcessor,
+    stt: FrameProcessor | None = None,
+    transport: BaseTransport | None = None,
+    vad_analyzer: VADAnalyzer | None = None,
+    start_strategies: list[BaseUserTurnStartStrategy] | None = None,
+    stop_strategies: list[BaseUserTurnStopStrategy] | None = None,
+    user_turn_stop_timeout: float = 5.0,
+    observers: list[BaseObserver] | None = None,
+    pipeline_idle_timeout_secs: float | None = None,
+    enable_rtvi: bool = True,
+    after_llm: list[FrameProcessor] | None = None,
+    after_output: list[FrameProcessor] | None = None,
+) -> Call:
+    """Put one call together. Start it with ``Call.start`` once the caller is connected.
+
+    ``stop_strategies`` defaults to Pipecat's own (Smart Turn); the strategy
+    that waits out pauses in details is always added. ``start_strategies``
+    defaults to Pipecat's (VAD, plus a transcript when VAD missed the speech).
+    ``after_llm`` and ``after_output`` let the test harnesses watch what the
+    LLM produces and what the caller hears.
+    """
+    rules = business.calls
+    call_end = CallEnd()
+    flow = BookingFlow(business, calendar, call_id, call_end)
+    detail_pauses = DetailPauseStopStrategy()
+
+    context = LLMContext()
+    aggregators = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=vad_analyzer,
+            user_turn_strategies=UserTurnStrategies(
+                start=start_strategies,
+                stop=[*(stop_strategies or default_user_turn_stop_strategies()), detail_pauses],
+            ),
+            user_turn_stop_timeout=user_turn_stop_timeout,
+            user_idle_timeout=rules.silence.ask_after_secs,
+            empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=INTERRUPTED_BY_NOISE),
+            user_mute_strategies=[call_end],
+        ),
+    )
+    user_aggregator, assistant_aggregator = aggregators
+
+    processors = [transport_input, stt, user_aggregator, llm, *(after_llm or []), tts]
+    processors += [transport_output, *(after_output or [])]
+    pipeline = Pipeline([p for p in processors if p is not None] + [assistant_aggregator])
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=observers or [],
+        idle_timeout_secs=pipeline_idle_timeout_secs,
+        enable_rtvi=enable_rtvi,
+    )
+
+    # The flow gives the LLM one step of the call at a time, with only that
+    # step's tools. See receptionist/booking/flow.py.
+    flow_manager = FlowManager(
+        worker=worker,
+        llm=llm,
+        context_aggregator=aggregators,
+        transport=transport,
+        global_functions=flow.global_functions(),
+    )
+
+    silence = SilenceWatch(rules.silence, worker, call_end)
+    silence.attach(user_aggregator)
+
+    @user_aggregator.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(aggregator, strategy, message):
+        # A caller turn with words in it: the flow counts failed turns per turn.
+        if message.content:
+            flow.caller_turn()
+
+    @flow_manager.event_handler("on_node_entered")
+    async def on_node_entered(flow_manager, entered: NodeEntered):
+        collects_details = bool((entered.metadata or {}).get(DETAIL_STEP))
+        detail_pauses.pause_secs = rules.detail_pause_secs if collects_details else 0.0
+        logger.debug(f"Node {entered.node}: end-of-turn pause {detail_pauses.pause_secs}s")
+
+    if isinstance(llm, ResilientGoogleLLMService):
+
+        async def before_apology() -> bool:
+            if not flow.note_failure("every model attempt failed"):
+                return True
+
+            # Hand over to a person instead of apologizing again. The node is
+            # set from a task: setting it here, inside the LLM's own request,
+            # would wait for frames that can't pass the LLM until it returns.
+            async def hand_over():
+                node = await flow.transfer(flow_manager, "the AI receptionist kept failing")
+                await flow_manager.set_node_from_config(node)
+
+            llm.create_task(hand_over(), "hand_over")
+            return False
+
+        llm.before_apology = before_apology
+
+    return Call(
+        business=business,
+        worker=worker,
+        flow=flow,
+        flow_manager=flow_manager,
+        context=context,
+        user_aggregator=user_aggregator,
+        call_end=call_end,
+        silence=silence,
+        detail_pauses=detail_pauses,
+    )

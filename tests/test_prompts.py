@@ -58,6 +58,9 @@ def test_prompt_never_lets_the_model_claim_a_booking_on_its_own(prompt):
     assert "never make up a time" in lowered
     assert "read phone numbers back digit by digit" in lowered
     assert "spell confirmation codes" in lowered
+    assert "never guess or offer one" in lowered
+    assert "call transfer_to_human" in lowered
+    assert "connects them to the on-call team" in lowered
 
 
 def test_prompt_describes_the_booking_rules(prompt, business):

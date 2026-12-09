@@ -13,6 +13,7 @@ from google.genai.errors import ServerError
 from scripted_llm import ScriptedGemini, call, fail, say, scripted_llm
 from support import details
 
+from receptionist.booking.speech import spell_code
 from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar, SQLiteCalendarStore
 from receptionist.config import DEFAULT_BUSINESS_FILE
@@ -85,7 +86,8 @@ async def test_a_caller_books_a_visit(business, calendar, store, model):
         # would have failed, and it needs no second LLM request.
         assert turn.llm_requests == 1
         assert turn.reply.startswith(
-            "Let me read that back. Dana Whitfield, phone 5 5 5, 0 1 4, 2 2 3 3, at 12 Alder Way"
+            "Let me read that back. Dana Whitfield, spelled W, H, I, T, F, I, E, L, D. "
+            "Phone 5 5 5, 0 1 4, 2 2 3 3, at 12 Alder Way"
         )
         assert turn.reply.strip().endswith("Is that all correct?")
 
@@ -167,12 +169,29 @@ async def test_a_window_taken_mid_call_is_offered_again_elsewhere(
 
 
 async def find_existing(c: TextCall, model: ScriptedGemini):
+    """Look the visit up by phone number. Riley then asks for its code."""
     model.next(call("manage_booking"), say("What number is it under?"))
     turn = await c.say("I need to change my appointment.")
     assert turn.node == "find_booking"
     model.next(call("find_booking", phone="(555) 014-2233"))
     turn = await c.say("It's 555 014 2233.")
+    assert turn.node == "verify_code"
+    # Fixed words, and nothing about the visit until the code matches.
+    assert turn.reply.startswith("I found a visit booked under that number.")
+    assert "Wednesday" not in turn.reply and "Dana" not in turn.reply
+    return turn
+
+
+async def verify(c: TextCall, model: ScriptedGemini, code: str):
+    """Say the visit's code, letter by letter as a caller would."""
+    spoken = spell_code(code)  # "K as in kilo, 7, ..."
+    model.next(call("verify_code", code=spoken))
+    turn = await c.say(f"It's {spoken}.")
     assert turn.node == "existing_booking"
+    assert turn.reply.startswith(
+        "Thanks, that matches. Your visit is tomorrow, Wednesday the 9th, between 8 and 10 "
+        "in the morning, for Dana Whitfield."
+    )
     return turn
 
 
@@ -182,8 +201,9 @@ async def test_a_caller_reschedules(business, calendar, store, model):
 
     async with text_call(business, calendar) as c:
         await find_existing(c, model)
+        await verify(c, model, original.confirmation)
         model.next(
-            call("start_reschedule", confirmation_code=original.confirmation.lower()),
+            call("start_reschedule"),
             call("check_availability", date="2026-12-10"),
             say("Thursday I have 8 to 10, 10 to noon, or noon to 2."),
         )
@@ -212,7 +232,8 @@ async def test_a_caller_cancels_after_confirming(business, calendar, store, mode
 
     async with text_call(business, calendar) as c:
         await find_existing(c, model)
-        model.next(call("start_cancellation", confirmation_code=original.confirmation))
+        await verify(c, model, original.confirmation)
+        model.next(call("start_cancellation"))
         turn = await c.say("I'd like to cancel it.")
         assert turn.node == "confirm_cancellation"
         # Nothing is cancelled until the caller says yes.
@@ -226,27 +247,29 @@ async def test_a_caller_cancels_after_confirming(business, calendar, store, mode
     assert store.find("5550142233") == []
 
 
-async def test_an_emergency_mid_booking_gets_the_urgent_callback(business, calendar, store, model):
+async def test_an_emergency_mid_booking_is_transferred_to_the_on_call_team(
+    business, calendar, store, model
+):
     async with text_call(business, calendar) as c:
         offered = await book_up_to_read_back(c, model)
         model.next(call("hold_slot", slot_id=first_option(offered)))
         await c.say("Eight to ten.")
 
-        model.next(
-            call("report_emergency"),
-            say("Turn off the main water valve if you safely can. What's your number?"),
-        )
+        model.next(call("report_emergency", what="burst pipe"))
         turn = await c.say("Wait, a pipe just burst and water is everywhere!")
-        assert turn.node == "emergency"
-        # The window this call was holding is handed back at once.
-        slot = store.schedule.slot_for_key("2026-12-09T08:00")
-        assert {o.slot: o.free for o in store.open_slots(slot.start.date(), 1)}[slot] == 2
 
-        model.next(call("record_callback", name="Dana Whitfield", phone=PHONE, reason="burst pipe"))
-        turn = await c.say("555 014 2233, Dana Whitfield.")
-
-    assert turn.node == "wrap_up"
-    assert result_of(turn.tool_calls[0])["status"] == "recorded"
+    assert turn.node == "transfer"
+    # Safety advice first, then the hold message, both fixed words that an
+    # interruption can't cut off, then the demo's explanation.
+    calls = business.calls
+    safety = " ".join(business.emergency.caller_safety.split())
+    assert turn.protected == [safety, calls.transfer.hold_message, calls.transfer.demo_message]
+    assert c.ended
+    assert c.call.call_end.reason == "transfer"
+    assert c.state["transfer"] == {"reason": "emergency: burst pipe", "to": "(555) 010-4499"}
+    # The window this call was holding is handed back at once.
+    slot = store.schedule.slot_for_key("2026-12-09T08:00")
+    assert {o.slot: o.free for o in store.open_slots(slot.start.date(), 1)}[slot] == 2
     assert store.find("5550142233") == []
 
 

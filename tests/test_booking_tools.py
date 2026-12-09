@@ -7,12 +7,14 @@ confused or manipulated model might send.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from support import details
 
-from receptionist.booking.flow import BookingFlow
+from receptionist.booking.flow import NO_CODE, NO_MORE_TRIES, BookingFlow
+from receptionist.booking.speech import spell_code
 from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar
 from receptionist.config import DEFAULT_BUSINESS_FILE
@@ -295,43 +297,124 @@ async def book_two(store):
     return codes
 
 
-async def test_only_bookings_this_call_looked_up_can_be_cancelled(flow, fm, store):
+async def found_one(flow, fm, store) -> str:
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
+    code = store.confirm(hold.id, "earlier", details()).confirmation
+    await flow.find_booking({"phone": "5550142233"}, fm)
+    return code
+
+
+async def test_finding_a_visit_asks_for_its_code_and_tells_nothing_else(flow, fm, store):
+    code = await found_one(flow, fm, store)
+
+    node = flow.verify_node()
+
+    said = node["pre_actions"][0]["text"]
+    assert said.startswith("I found a visit booked under that number. To make changes, I need")
+    assert "Wednesday" not in said and "Dana" not in said
+    # Neither the fixed words nor the model's instructions carry the code.
+    assert code not in said and code not in node["task_messages"][0]["content"]
+    assert [f.name for f in node["functions"]] == ["verify_code", "no_code"]
+
+
+async def test_the_right_code_unlocks_the_visit(flow, fm, store):
+    code = await found_one(flow, fm, store)
+
+    result, node = await flow.verify_code({"code": code.lower()}, fm)
+
+    assert result == {"status": "verified"}
+    assert node_name(node) == "existing_booking"
+    assert node["pre_actions"][0]["text"] == (
+        "Thanks, that matches. Your visit is tomorrow, Wednesday the 9th, between 8 and 10 in "
+        "the morning, for Dana Whitfield. Would you like to move it, or cancel it?"
+    )
+    assert code not in node["task_messages"][0]["content"]
+
+
+async def test_the_code_can_be_said_with_the_phonetic_alphabet(flow, fm, store):
+    code = await found_one(flow, fm, store)
+
+    _, node = await flow.verify_code({"code": f"my code is {spell_code(code)}"}, fm)
+
+    assert node_name(node) == "existing_booking"
+
+
+async def test_a_wrong_code_is_read_back_and_counted(flow, fm, store):
+    await found_one(flow, fm, store)
+
+    result, node = await flow.verify_code({"code": "kilo seven papa three"}, fm)
+
+    assert node is None
+    assert result["error"].startswith("The code K as in kilo, 7, P as in papa, 3 doesn't match.")
+    assert "2 tries left" in result["error"]
+
+
+async def test_three_wrong_codes_lead_to_a_message_not_a_change(flow, fm, store):
+    code = await found_one(flow, fm, store)
+    for left in ("2 tries", "1 try"):
+        result, _ = await flow.verify_code({"code": "K7P3"}, fm)
+        assert f"{left} left" in result["error"]
+
+    result, node = await flow.verify_code({"code": "K7P4"}, fm)
+
+    assert result == {"status": "not verified"}
+    assert node_name(node) == "take_message"
+    assert node["pre_actions"][0]["text"] == NO_MORE_TRIES
+    # The right code doesn't help now, and a new search doesn't give more tries.
+    _, node = await flow.verify_code({"code": code}, fm)
+    assert node_name(node) == "take_message"
+    _, node = await flow.manage_booking({}, fm)
+    assert node_name(node) == "take_message"
+    assert len(store.find("5550142233")) == 1
+
+
+async def test_no_code_means_a_message_instead(flow, fm, store):
+    await found_one(flow, fm, store)
+
+    result, node = await flow.no_code({}, fm)
+    assert result == {"status": "taking a message"}
+
+    assert node_name(node) == "take_message"
+    assert node["pre_actions"][0]["text"] == NO_CODE
+    assert [f.name for f in node["functions"]] == ["record_callback"]
+
+
+async def test_a_visit_cant_be_changed_before_its_code_is_checked(flow, fm, store):
+    await found_one(flow, fm, store)
+
+    for start in (flow.start_cancellation, flow.start_reschedule):
+        result, node = await start({}, fm)
+        assert "hasn't been checked" in result["error"]
+        assert node_name(node) == "verify_code"
+
+
+async def test_only_codes_of_visits_this_call_looked_up_count(flow, fm, store):
     codes = await book_two(store)
     hold = store.hold(store.schedule.slot_for_key("2026-12-11T08:00"), "stranger")
     strangers = store.confirm(hold.id, "stranger", details(phone="5550199999")).confirmation
     await flow.find_booking({"phone": "5550142233"}, fm)
 
-    result, node = await flow.start_cancellation({"confirmation_code": strangers}, fm)
+    result, node = await flow.verify_code({"code": strangers}, fm)
+    assert "doesn't match" in result["error"] and node is None
 
-    assert "error" in result and node is None
-    result, node = await flow.start_cancellation({"confirmation_code": codes[1]}, fm)
-    assert node_name(node) == "confirm_cancellation"
+    # With two visits found, the code also says which one the caller means.
+    _, node = await flow.verify_code({"code": codes[1]}, fm)
     assert fm.state["selected"] == codes[1]
+    _, node = await flow.start_cancellation({}, fm)
     assert node["pre_actions"][0]["text"] == (
         "Just to confirm, you'd like to cancel your visit Thursday the 10th, between 8 and 10 "
         "in the morning?"
     )
 
 
-async def test_several_visits_found_are_read_out_and_the_caller_asked_which(flow, fm, store):
+async def test_several_visits_found_are_counted_not_read_out(flow, fm, store):
     await book_two(store)
 
     _, node = await flow.find_booking({"phone": "5550142233"}, fm)
 
     said = node["pre_actions"][0]["text"]
-    assert said.startswith("I found 2 visits under that number: tomorrow, Wednesday the 9th")
-    assert said.endswith("Which one is it?")
-
-
-async def test_with_one_booking_found_a_garbled_code_still_means_that_one(flow, fm, store):
-    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
-    code = store.confirm(hold.id, "earlier", details()).confirmation
-    await flow.find_booking({"phone": "5550142233"}, fm)
-
-    _, node = await flow.start_reschedule({"confirmation_code": "kilo seven"}, fm)
-
-    assert node_name(node) == "offer_slots"
-    assert fm.state["selected"] == code
+    assert said.startswith("I found 2 visits booked under that number.")
+    assert "Wednesday" not in said
 
 
 async def test_finding_nothing_reads_the_searched_number_back(flow, fm):
@@ -343,10 +426,9 @@ async def test_finding_nothing_reads_the_searched_number_back(flow, fm):
 
 
 async def test_rescheduling_never_offers_the_current_window(flow, fm, store):
-    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
-    store.confirm(hold.id, "earlier", details())
-    await flow.find_booking({"phone": "5550142233"}, fm)
-    await flow.start_reschedule({"confirmation_code": ""}, fm)
+    code = await found_one(flow, fm, store)
+    await flow.verify_code({"code": code}, fm)
+    await flow.start_reschedule({}, fm)
 
     result, _ = await flow.check_availability({"date": "2026-12-09"}, fm)
 
@@ -364,9 +446,140 @@ async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):
     result, node = await flow.record_callback({"name": "Dana", "phone": "12"}, fm)
 
     assert "error" in result and node is None
-    result, node = await flow.record_callback_urgent({"name": "Dana", "phone": "5550142233"}, fm)
+    result, node = await flow.record_callback({"name": "Dana", "phone": "5550142233"}, fm)
     assert node_name(node) == "wrap_up"
-    assert "right back" in node["task_messages"][0]["content"]
+    assert node["pre_actions"][0]["text"].startswith("I've passed your message on")
+
+
+# --- Transfers, failures and goodbyes -----------------------------------------------
+
+
+def ending(node) -> list[str]:
+    """The words an ending node says before it hangs up."""
+    [action] = node["pre_actions"]
+    assert action["type"] == "function"
+    return action["lines"]
+
+
+async def test_a_transfer_frees_the_held_window_and_records_why(flow, fm, store):
+    await ready_to_hold(flow, fm)
+    await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
+
+    result, node = await flow.transfer_to_human({"reason": "wants to talk to a plumber"}, fm)
+
+    assert result == {"status": "transferring"}
+    assert node_name(node) == "transfer"
+    assert node["functions"] == [] and node["respond_immediately"] is False
+    calls = flow.business.calls
+    assert ending(node) == [calls.transfer.hold_message, calls.transfer.demo_message]
+    assert fm.state["transfer"] == {"reason": "wants to talk to a plumber", "to": "(555) 010-4499"}
+    assert "hold" not in fm.state
+    slot = store.schedule.slot_for_key("2026-12-09T08:00")
+    assert {o.slot: o.free for o in store.open_slots(slot.start.date(), 1)}[slot] == 2
+
+
+async def test_an_emergency_gets_the_safety_advice_before_the_transfer(flow, fm):
+    _, node = await flow.report_emergency({"what": "sewage backing up"}, fm)
+
+    lines = ending(node)
+    assert lines[0].startswith("If water is leaking, turn off the main water shutoff valve")
+    assert lines[1] == flow.business.calls.transfer.hold_message
+    assert fm.state["transfer"]["reason"] == "emergency: sewage backing up"
+
+
+async def test_saying_goodbye_ends_the_call(flow, fm):
+    _, node = await flow.end_call({}, fm)
+
+    assert node_name(node) == "goodbye"
+    assert ending(node) == ["Thanks for calling Northside Plumbing. Goodbye!"]
+
+
+def tool(node_or_tools, name):
+    """The handler Flows would run for a tool, failure counting included."""
+    tools = node_or_tools["functions"] if isinstance(node_or_tools, dict) else node_or_tools
+    return next(t for t in tools if t.name == name).handler
+
+
+async def test_two_failed_caller_turns_in_a_row_go_to_a_person(flow, fm):
+    await flow.start_booking({"issue": "leaky tap"}, fm)
+    record = tool(flow.contact_node(), "record_contact_details")
+
+    flow.caller_turn()
+    result, node = await record({**CONTACT, "phone": "555 01"}, fm)
+    assert "error" in result and node is None
+    # A second error in the same caller turn (the model retried) counts once.
+    result, node = await record({**CONTACT, "phone": "555 02"}, fm)
+    assert "error" in result and node is None
+    assert flow.failed_turns == 1
+
+    flow.caller_turn()
+    result, node = await record({**CONTACT, "phone": "555 03"}, fm)
+
+    assert result == {"status": "transferring"}
+    assert node_name(node) == "transfer"
+    assert fm.state["transfer"]["reason"].startswith("couldn't help: the phone number '555 03'")
+
+
+async def test_a_turn_that_goes_fine_starts_the_count_over(flow, fm):
+    await flow.start_booking({"issue": "leaky tap"}, fm)
+    record = tool(flow.contact_node(), "record_contact_details")
+
+    flow.caller_turn()
+    await record({**CONTACT, "phone": "555 01"}, fm)
+    flow.caller_turn()  # a turn with no failure in it
+    flow.caller_turn()
+    result, node = await record({**CONTACT, "phone": "555 02"}, fm)
+
+    assert "error" in result and node is None
+    assert flow.failed_turns == 1
+
+
+async def test_wrong_codes_have_their_own_limit_and_dont_count_as_failures(flow, fm, store):
+    await found_one(flow, fm, store)
+    verify = tool(flow.verify_node(), "verify_code")
+    for _ in range(2):
+        flow.caller_turn()
+        result, node = await verify({"code": "K7P3"}, fm)
+        assert "doesn't match" in result["error"] and node is None
+
+    assert flow.failed_turns == 0
+
+
+async def test_handing_over_can_be_turned_off(store, fm):
+    business = load_business(DEFAULT_BUSINESS_FILE)
+    transfer = replace(business.calls.transfer, after_failed_turns=0)
+    business = replace(business, calls=replace(business.calls, transfer=transfer))
+    flow = BookingFlow(business, AsyncCalendar(store), "call-1")
+    record = tool(flow.contact_node(), "record_contact_details")
+
+    for _ in range(3):
+        flow.caller_turn()
+        _, node = await record({**CONTACT, "phone": "555"}, fm)
+        assert node is None
+
+
+# --- Spelling the surname back -------------------------------------------------------
+
+
+async def test_a_common_surname_isnt_spelled(flow, fm):
+    fm.hears("John Smith")
+    await flow.start_booking({"issue": "leaky tap"}, fm)
+    await flow.record_contact_details({**CONTACT, "name": "John Smith"}, fm)
+    _, node = await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
+
+    assert node["pre_actions"][0]["text"].startswith("Let me read that back. John Smith. Phone")
+
+
+async def test_a_corrected_surname_is_spelled_even_if_common(flow, fm):
+    await flow.start_booking({"issue": "leaky tap"}, fm)
+    await flow.record_contact_details({**CONTACT, "name": "John Smyth"}, fm)
+    await flow.hold_slot({"slot_id": "2026-12-09T08:00"}, fm)
+
+    _, node = await flow.correct_details({"name": "John Smith"}, fm)
+
+    assert node["pre_actions"][0]["text"].startswith(
+        "Let me read that back. John Smith, spelled S, M, I, T, H. Phone"
+    )
 
 
 # --- Duplicate calls and other edge cases ---------------------------------------
@@ -386,10 +599,9 @@ async def test_the_same_confirm_sent_twice_at_once_books_once(flow, fm, store):
 
 
 async def test_the_same_move_sent_twice_at_once_moves_once_and_says_so(flow, fm, store):
-    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
-    store.confirm(hold.id, "earlier", details())
-    await flow.find_booking({"phone": "5550142233"}, fm)
-    await flow.start_reschedule({"confirmation_code": ""}, fm)
+    code = await found_one(flow, fm, store)
+    await flow.verify_code({"code": code}, fm)
+    await flow.start_reschedule({}, fm)
     await flow.hold_slot({"slot_id": "2026-12-10T08:00"}, fm)
 
     first, second = await asyncio.gather(
