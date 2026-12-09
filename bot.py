@@ -21,6 +21,7 @@ from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar, SQLiteCalendarStore
 from receptionist.call import build_call
 from receptionist.config import ConfigError, load_settings
+from receptionist.console import use_utf8_output
 from receptionist.metrics import TTFBLogger
 from receptionist.prompts import build_system_prompt
 from receptionist.services import build_llm, build_stt, build_tts
@@ -102,11 +103,8 @@ if __name__ == "__main__":
         # Download the local voice model now, not during the first call.
         build_tts(startup_settings)
 
-    # The dev runner prints a Unicode banner. On Windows, output redirected to a
-    # file or pipe defaults to cp1252 and the banner would crash the server.
-    for stream in (sys.stdout, sys.stderr):
-        if stream.encoding and stream.encoding.lower() != "utf-8":
-            stream.reconfigure(encoding="utf-8")
+    # The dev runner prints a Unicode banner; see receptionist/console.py.
+    use_utf8_output()
 
     from pipecat.runner.run import main
 

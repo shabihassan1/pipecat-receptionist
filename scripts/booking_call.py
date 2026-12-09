@@ -43,6 +43,7 @@ from receptionist.config import (
     SUPPORTED_TTS_PROVIDERS,
     ConfigError,
 )
+from receptionist.console import use_utf8_output
 from receptionist.prompts import build_system_prompt
 from receptionist.resilience import FALLBACK_APOLOGY
 from receptionist.services import build_llm, build_tts
@@ -215,6 +216,8 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
     args = parser.parse_args()
 
+    # Model replies can hold characters cp1252 lacks; see receptionist/console.py.
+    use_utf8_output()
     load_dotenv(override=True)
     logger.remove()
     logger.add(sys.stderr, level="DEBUG" if args.verbose else "WARNING")

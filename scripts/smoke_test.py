@@ -57,6 +57,7 @@ from receptionist.config import (
     Settings,
     load_settings,
 )
+from receptionist.console import use_utf8_output
 from receptionist.metrics import TTFBLogger
 from receptionist.prompts import build_system_prompt
 from receptionist.services import build_llm, build_tts
@@ -241,6 +242,8 @@ async def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
     args = parser.parse_args()
 
+    # Model replies can hold characters cp1252 lacks; see receptionist/console.py.
+    use_utf8_output()
     load_dotenv(override=True)
     logger.remove()
     logger.add(sys.stderr, level="DEBUG" if args.verbose else "INFO")
