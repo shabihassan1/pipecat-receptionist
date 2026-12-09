@@ -43,8 +43,9 @@ class FakeFlowManager(SimpleNamespace):
 @pytest.fixture
 def fm() -> FakeFlowManager:
     fm = FakeFlowManager()
-    # Most tests are about other things: the caller has said their number.
-    fm.hears("My number is 555 014 2233.")
+    # Most tests are about other things: the caller has said their number
+    # and address.
+    fm.hears("My number is 555 014 2233.", "It's 12 Alder Way.")
     return fm
 
 
@@ -59,6 +60,18 @@ async def ready_to_hold(flow, fm):
 
 
 # --- Contact details -----------------------------------------------------------
+
+
+async def test_an_address_the_caller_never_said_is_refused(flow, fm):
+    result, node = await flow.record_contact_details({**CONTACT, "address": "9 Birch Road"}, fm)
+
+    assert node is None
+    assert "hasn't said that address" in result["error"]
+    # Written differently from how the caller said it still counts.
+    result, node = await flow.record_contact_details(
+        {**CONTACT, "address": "12 Alder Way, Elm Grove"}, fm
+    )
+    assert node_name(node) == "offer_slots"
 
 
 @pytest.mark.parametrize("phone", ["555-0142", "555 014 22334 5", "call me", ""])
@@ -103,7 +116,7 @@ async def test_a_phone_number_the_caller_never_said_is_refused(flow):
 
 async def test_a_number_said_over_several_turns_counts_as_said(flow):
     fm = FakeFlowManager()
-    fm.hears("It's five five five,", "zero one four,", "two two three three.")
+    fm.hears("It's five five five,", "zero one four,", "two two three three.", "12 Alder Way")
 
     _, node = await flow.record_contact_details(CONTACT, fm)
 
@@ -449,6 +462,16 @@ async def test_a_callback_needs_a_name_and_a_real_number(flow, fm):
     result, node = await flow.record_callback({"name": "Dana", "phone": "5550142233"}, fm)
     assert node_name(node) == "wrap_up"
     assert node["pre_actions"][0]["text"].startswith("I've passed your message on")
+
+
+async def test_a_made_up_address_is_left_out_of_a_message(flow, fm):
+    # Seen live: with no address given, the model recorded the business's town.
+    result, node = await flow.record_callback(
+        {"name": "Dana Whitfield", "phone": "5550142233", "address": "Brookfield"}, fm
+    )
+
+    assert result["status"] == "recorded"
+    assert node_name(node) == "wrap_up"
 
 
 # --- Transfers, failures and goodbyes -----------------------------------------------

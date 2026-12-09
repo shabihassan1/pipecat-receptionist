@@ -100,6 +100,10 @@ def _letters_and_digits(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
+def _letters_and_digits_words(text: str) -> list[str]:
+    return "".join(ch if ch.isalnum() else " " for ch in text.lower()).split()
+
+
 _STREET_WORDS = {"street": "st", "avenue": "ave", "road": "rd", "drive": "dr", "lane": "ln"}
 
 
@@ -827,6 +831,18 @@ class BookingFlow:
         home = _letters_and_digits(business_parts[-1])
         return not named or home in named
 
+    def _address_said(self, address: str, fm: FlowManager) -> bool:
+        """Whether the caller said at least one word of an address (numbers aside).
+
+        A looser check than for phone numbers: the model may write "Twelve
+        Alder Way" as "12 Alder Way, Elm Grove", but a street or town name
+        the caller never said is made up. Seen live: with no address given,
+        the model recorded the business's own town for a message.
+        """
+        said = set(_letters_and_digits_words(self._caller_said(fm)))
+        words = [w for w in _letters_and_digits_words(address) if not w.isdigit() and len(w) > 2]
+        return any(w in said for w in words)
+
     def _validated_details(
         self, args: FlowArgs, fm: FlowManager, *, partial: bool
     ) -> tuple[dict, list[str]]:
@@ -846,6 +862,14 @@ class BookingFlow:
                 "that is this business's own address, not the caller's; ask for the address of "
                 "the visit"
             )
+        elif "address" in details and not self._address_said(details["address"], fm):
+            del details["address"]
+            # Where the address is optional (a message), it is just left out.
+            if not partial:
+                problems.append(
+                    "the caller hasn't said that address. Never fill in a detail the caller "
+                    "didn't give; ask for the address"
+                )
         if raw_phone := _text(args, "phone"):
             phone, problem = self._phone(raw_phone, fm)
             if phone is None:
