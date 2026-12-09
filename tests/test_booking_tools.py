@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from support import details
 
-from receptionist.booking.flow import NO_CODE, NO_MORE_TRIES, BookingFlow
+from receptionist.booking.flow import NO_CODE, NO_MORE_TRIES, BookingFlow, literal
 from receptionist.booking.speech import spell_code
 from receptionist.business import load_business
 from receptionist.calendar import AsyncCalendar
@@ -657,3 +657,27 @@ async def test_caller_text_is_capped_before_it_reaches_later_prompts(flow, fm):
     await flow.record_contact_details({**CONTACT, "name": "Dana " + "x" * 300}, fm)
 
     assert len(fm.state["booking"]["name"]) == 60
+
+
+@pytest.mark.parametrize(
+    ("text", "escaped"),
+    [
+        ("Dana {{ booking.phone }}", r"Dana \{{ booking.phone }}"),
+        ("{{x}} and {{ y.z }}", r"\{{x}} and \{{ y.z }}"),
+        ("{not a placeholder} {{ 1x }}", "{not a placeholder} {{ 1x }}"),
+    ],
+)
+def test_placeholders_in_node_text_are_made_literal(text, escaped):
+    assert literal(text) == escaped
+
+
+async def test_every_node_text_goes_through_literal(flow, fm, store):
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier")
+    store.confirm(hold.id, "earlier", details(name="{{ selected }}"))
+    code = store.find("5550142233")[0].confirmation
+    await flow.find_booking({"phone": "5550142233"}, fm)
+
+    _, node = await flow.verify_code({"code": code}, fm)
+
+    assert r"\{{ selected }}" in node["pre_actions"][0]["text"]
+    assert r"\{{ selected }}" in node["task_messages"][0]["content"]

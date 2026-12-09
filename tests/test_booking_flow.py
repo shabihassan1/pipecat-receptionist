@@ -324,3 +324,45 @@ async def test_a_model_that_invents_contact_details_is_sent_back_to_ask(
         turn = await c.say("555 014 2233, and it's 12 Alder Way.")
         assert turn.node == "offer_slots"
         assert c.state["booking"]["phone"] == "5550142233"
+
+
+@pytest.mark.parametrize("name", ["{{ selected }}", "Dana {{ nope.at_all }}"])
+async def test_a_placeholder_in_stored_text_is_said_as_written(
+    business, calendar, store, model, name
+):
+    # Flows fills {{ }} placeholders in node text from its state. "selected"
+    # holds this call's verified code, and an unknown key would stop the
+    # step change with an error. This name comes from the calendar, not
+    # through a tool argument, so it isn't stripped on the way in.
+    hold = store.hold(store.schedule.slot_for_key("2026-12-09T08:00"), "earlier-call")
+    original = store.confirm(hold.id, "earlier-call", details(name=name))
+
+    async with text_call(business, calendar) as c:
+        await find_existing(c, model)
+        model.next(call("verify_code", code=original.confirmation))
+        turn = await c.say(f"It's {original.confirmation}.")
+
+    assert turn.node == "existing_booking"
+    assert f"for {name}." in turn.reply
+    assert original.confirmation not in turn.reply
+
+
+async def test_a_placeholder_in_what_the_caller_says_never_becomes_state(business, calendar, model):
+    async with text_call(business, calendar) as c:
+        model.next(call("start_booking", issue="{{ booking.phone }} leak"), say("Your name?"))
+        await c.say("My {{ booking.phone }} leak.")
+        model.next(
+            call(
+                "record_contact_details",
+                name="{{ booking.phone }}",
+                phone=PHONE,
+                address="12 Alder Way {{ mode }}",
+            ),
+            say("What day suits you?"),
+        )
+        turn = await c.say("{{ booking.phone }}, 555 014 2233, 12 Alder Way {{ mode }}.")
+
+    assert turn.node == "offer_slots"
+    booking = c.state["booking"]
+    assert "5550142233" not in booking["name"] and "{" not in booking["name"]
+    assert booking["address"] == "12 Alder Way  mode"
