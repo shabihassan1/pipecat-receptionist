@@ -2,6 +2,7 @@
 
     uv run scripts/smoke_test.py                  # provider from LLM_PROVIDER
     uv run scripts/smoke_test.py --provider groq  # needs GROQ_API_KEY
+    uv run scripts/smoke_test.py --fallback groq  # Groq answers if Gemini fails
     uv run scripts/smoke_test.py --tts piper      # local TTS, no quota
     uv run scripts/smoke_test.py --provider openai --tts openai  # needs OPENAI_API_KEY
     uv run scripts/smoke_test.py --question "Do you serve Elm Grove?"
@@ -143,13 +144,16 @@ class TurnObserver(BaseObserver):
             r.llm_first_text_secs = r.elapsed()
         elif isinstance(data.frame, ErrorFrame):
             r.errors.append(f"{data.source}: {data.frame.error}")
-            # An LLM error can still end in speech (the apology when every
-            # model failed), so keep collecting that turn. Any other error ends it.
-            if not isinstance(data.source, LLMService):
+            # An LLM that fails after its first sentence still ends the reply
+            # there, so keep collecting that turn. An error that reaches here
+            # before any words means no LLM could answer; any other ends it too.
+            if not (isinstance(data.source, LLMService) and r.llm_first_text_secs is not None):
                 self._done.set()
 
 
-def resolve_settings(provider: str | None, tts: str | None) -> Settings:
+def resolve_settings(
+    provider: str | None, tts: str | None, fallback: str | None = None
+) -> Settings:
     """Settings from the environment, with the command line's providers in place of its own.
 
     Goes through ``load_settings`` so a missing key for the chosen provider is
@@ -160,6 +164,9 @@ def resolve_settings(provider: str | None, tts: str | None) -> Settings:
         env["LLM_PROVIDER"] = provider
     if tts:
         env["TTS_PROVIDER"] = tts
+    if fallback is not None:
+        # "none" turns off a fallback set in the environment.
+        env["LLM_FALLBACK_PROVIDER"] = "" if fallback == "none" else fallback
     return load_settings(env)
 
 
@@ -201,10 +208,11 @@ async def run_turn(question: str, settings: Settings) -> TurnResult:
         await worker.queue_frame(EndFrame())
     await run_task
 
-    result.answered_by = getattr(llm, "last_reply_model", None)
-    # A failed request still stops the TTFB timer, so only trust it on success.
-    if result.ok:
-        result.llm_ttfb = ttfb.first(type(llm).__name__)
+    result.answered_by = llm.last_reply_model
+    # A failed request still stops the TTFB timer, so only trust it on success,
+    # and only the timer of the LLM that answered.
+    if result.ok and llm.last_reply_llm is not None:
+        result.llm_ttfb = ttfb.first(llm.last_reply_llm.name)
         result.tts_ttfb = ttfb.first(type(tts).__name__)
     return result
 
@@ -215,9 +223,10 @@ def _fmt(value: float | None) -> str:
 
 def report(result: TurnResult, settings: Settings) -> None:
     print()
-    print(f"LLM:               {settings.llm_provider} ({settings.llm_model})")
+    chain = ", then ".join(f"{provider} ({model})" for provider, model in settings.llm_chain)
+    print(f"LLM:               {chain}")
     if result.answered_by and result.answered_by != settings.llm_model:
-        print(f"Answered by:       {result.answered_by} (fallback, the main model failed)")
+        print(f"Answered by:       {result.answered_by} (fallback, the main LLM failed)")
     print(f"TTS:               {settings.tts_provider} ({settings.tts_voice})")
     print(f"Reply:             {result.reply or '(none)'}")
     print(
@@ -237,6 +246,12 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--provider", choices=SUPPORTED_LLM_PROVIDERS, default=None)
     parser.add_argument("--tts", choices=SUPPORTED_TTS_PROVIDERS, default=None)
+    parser.add_argument(
+        "--fallback",
+        choices=(*SUPPORTED_LLM_PROVIDERS, "none"),
+        default=None,
+        help="LLM provider to ask when the main one fails (default: LLM_FALLBACK_PROVIDER)",
+    )
     parser.add_argument("--question", default="What are your hours?")
     parser.add_argument("--attempts", type=int, default=4)
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
@@ -249,7 +264,7 @@ async def main() -> int:
     logger.add(sys.stderr, level="DEBUG" if args.verbose else "INFO")
 
     try:
-        settings = resolve_settings(args.provider, args.tts)
+        settings = resolve_settings(args.provider, args.tts, args.fallback)
     except ConfigError as e:
         print(f"Configuration error: {e}")
         return 2

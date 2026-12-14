@@ -157,7 +157,7 @@ def seed_booking(store: SQLiteCalendarStore) -> str:
 
 async def run(args: argparse.Namespace) -> int:
     try:
-        settings = resolve_settings(args.provider, args.tts)
+        settings = resolve_settings(args.provider, args.tts, args.fallback)
     except ConfigError as e:
         print(f"Configuration error: {e}")
         return 2
@@ -171,7 +171,8 @@ async def run(args: argparse.Namespace) -> int:
 
     llm = build_llm(settings, build_system_prompt(business, calendar.now()))
     tts = build_tts(settings) if args.tts else None
-    print(f"LLM {settings.llm_provider} ({settings.llm_model}), calendar {db}")
+    chain = ", then ".join(f"{provider} ({model})" for provider, model in settings.llm_chain)
+    print(f"LLM {chain}; calendar {db}")
 
     async with TextCall(business, calendar, llm, tts=tts) as call:
         print(f"\nRiley: {business.greeting}")
@@ -212,6 +213,12 @@ def main() -> int:
     parser.add_argument("--interactive", action="store_true", help="type the caller's lines")
     parser.add_argument("--provider", choices=SUPPORTED_LLM_PROVIDERS, default=None)
     parser.add_argument("--tts", choices=SUPPORTED_TTS_PROVIDERS, default=None)
+    parser.add_argument(
+        "--fallback",
+        choices=(*SUPPORTED_LLM_PROVIDERS, "none"),
+        default=None,
+        help="LLM provider to ask when the main one fails (default: LLM_FALLBACK_PROVIDER)",
+    )
     parser.add_argument("--db", help="calendar file (default: a throwaway one)")
     parser.add_argument("--verbose", action="store_true", help="show Pipecat debug logs")
     args = parser.parse_args()
