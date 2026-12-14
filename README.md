@@ -67,7 +67,7 @@ flowchart LR
     caller([Caller in browser]) -- WebRTC audio --> tin[Transport in]
     tin --> stt[STT<br/>Gemini, Deepgram or Groq Whisper]
     stt --> ua[User aggregator<br/>Silero VAD + turn detection]
-    ua --> llm[LLM<br/>Gemini with fallback, Groq, OpenAI,<br/>Anthropic or any OpenAI-compatible server]
+    ua --> llm[LLM, with a fallback LLM<br/>Gemini, Groq, OpenAI, Anthropic<br/>or any OpenAI-compatible server]
     llm --> tts[TTS<br/>Piper, Cartesia, ElevenLabs, OpenAI or Gemini]
     tts --> tout[Transport out]
     tout -- WebRTC audio --> caller
@@ -88,7 +88,7 @@ flowchart LR
 | `receptionist/turns.py` | Turn-taking: longer pauses while the caller gives details, and which transcripts may start a turn. |
 | `receptionist/config.py` | Settings from environment variables. The only place that reads them. |
 | `receptionist/services.py` | Builds STT, LLM and TTS from settings. One table per part, one builder per provider. |
-| `receptionist/resilience.py` | Gemini LLM that retries on a fallback model, sets a stalling model aside, and never ends in silence. |
+| `receptionist/resilience.py` | Asks the next LLM (another model or provider) when one fails mid-call, sets a failing one aside, and never ends in silence. |
 | `receptionist/business.py` | Loads and validates the business facts and booking rules. |
 | `data/business.yaml` | Northside Plumbing: hours, area, services and prices, emergency policy, booking rules. |
 | `receptionist/prompts.py` | The system prompt, written for speech, with today's date. |
@@ -111,21 +111,23 @@ Some decisions worth calling out:
   every fact in the file reaches the prompt.
 - **Every service reports latency.** Pipecat metrics are on, and each service's time
   to first byte is logged on every turn, so slow turns can be traced to their cause.
-- **An LLM failure never ends in silence.** Pipecat's `GoogleLLMService` turns a 503
-  "high demand", even one raised after the first words, into a non-fatal error and
-  stops; the caller heard "I am" and then nothing. `ResilientGoogleLLMService` holds
-  streamed text until a sentence is complete (TTS waits for that anyway), retries a
-  failed request once on a fallback model, and if that fails too says "Sorry, I'm
-  having trouble on my end. Could you say that once more?". It is a workaround in
-  the bot; Pipecat is unchanged. For now this layer covers Gemini only; the other
-  LLM providers run as Pipecat ships them.
-- **A stalling model is set aside, then tried again.** On the free tier,
+- **An LLM failure never ends in silence.** Pipecat's LLM services turn a 503
+  "high demand", a 429 or a timeout, even one raised after the first words, into a
+  non-fatal error and stop; the caller heard "I am" and then nothing. `FallbackLLM`
+  holds streamed text until a sentence is complete (TTS waits for that anyway),
+  sends a failed request to the next LLM in the chain (Gemini's lighter model, then
+  `LLM_FALLBACK_PROVIDER` if set), and only if every LLM fails says "Sorry, I'm
+  having trouble on my end. Could you say that once more?". It is built on
+  Pipecat's `LLMSwitcher`, whose own failover strategy only switches after errors
+  that are permanent and never resends the request that failed; Pipecat is
+  unchanged. See [When the LLM fails](#when-the-llm-fails).
+- **A failing LLM is set aside, then tried again.** On the free tier,
   `gemini-3.6-flash` sometimes stalls on almost every request for minutes at a
-  time, and each stall costs the caller the full 5 s timeout before the fallback
-  answers. So after the main model fails, the next turns ask the fallback first:
-  for 1 minute after a timeout or server error, doubling while it keeps failing (up
-  to 5 minutes), and for 5 minutes after a 429. Then the main model is asked first
-  again, and one good answer clears its record.
+  time, and each stall costs the caller the full 5 s timeout before the next LLM
+  answers. So after an LLM fails, the next turns ask the others first: for 1
+  minute after a timeout or server error, doubling while it keeps failing (up to 5
+  minutes), and for 5 minutes after a 429. Then it is asked first again, and one
+  good answer clears its record.
 - **Two-part answers stay one turn.** Gemini STT returns "My name is John." and
   "John Rogers" as two final transcripts, the second about 0.65 to 0.70 s after the
   caller stops. Pipecat's default wait for it is 0.60 s, so the turn used to end
@@ -308,12 +310,13 @@ offer and the hold, a reschedule and a cancellation (each after the code check),
 and an emergency in the middle of a booking. Each test then checks the calendar
 itself.
 
-**Flows and Gemini's retry layer.** Flows ships inside `pipecat-ai` 1.18 as
+**Flows and the fallback LLM.** Flows ships inside `pipecat-ai` 1.18 as
 `pipecat.flows` (the standalone `pipecat-ai-flows` package stops at `pipecat-ai`
-1.4). It works with every LLM provider here. The Gemini retry and fallback layer
-covers tool-calling turns as well: a tool call is held back with the text until the
-response is complete, so a failed request is retried on the fallback model before
-any tool runs. A test checks this.
+1.4). It works with every LLM provider here, and takes the fallback chain as its
+LLM: each step's tools and system instruction reach every LLM in it. The fallback
+covers tool-calling turns as well: a tool only runs once a response has arrived
+whole, so a failed request goes to the next LLM before any tool runs. Tests check
+this for a Gemini model fallback and for Groq standing in for Gemini mid-call.
 
 ### Booking rules
 
@@ -455,16 +458,40 @@ in pieces, it read back "555-666-111" and asked for "one more digit".
 
 ### When the LLM fails
 
-The Gemini layer retries a failed request on a fallback model and apologizes
-only when both fail. Other providers get a smaller guard: if a request fails
-before the reply said anything (a 429, a server error, a timeout), Riley says the
-same fixed apology, and on the second failed turn in a row she hands over to a
-person. Without it the caller heard nothing, and with no speech the silence
-timer never started either. There is no retry or fallback model for them yet.
+Every provider runs inside `FallbackLLM` (`receptionist/resilience.py`), which
+asks the LLMs of the chain in turn:
 
-On Groq's free tier, a call's requests can outrun the per-minute token limit.
-The OpenAI client that Pipecat uses for Groq then waits and retries on its own,
-twice, for as long as Groq's `retry-after` says, with the caller hearing nothing.
+1. The main LLM (`LLM_PROVIDER`).
+2. With Gemini as the main provider, its lighter model
+   (`GEMINI_FALLBACK_LLM_MODEL`), which has capacity of its own.
+3. The fallback provider (`LLM_FALLBACK_PROVIDER`), if set: for example Groq
+   when Gemini's quota runs out, or Gemini when Groq's does.
+
+A request fails over when it times out (no words for `LLM_TIMEOUT_SECS`, before
+the first or between them), can't connect, gets a 408, a 429 or a server error,
+or leaves the service unusable (Pipecat's verdict on a rejected key). The next
+LLM gets the same request, with the same conversation, step and tools, and the
+caller hears only its answer, with no apology. The LLMs share a time budget of
+one timeout each, so one that fails fast leaves the next more time. A failure
+after the first sentence was spoken ends the reply there instead.
+
+Moving between providers mid-call is safe both ways. Gemini keeps "thought
+signatures" in the conversation for its own use. When another provider answers,
+Pipecat leaves them out and logs `Attempted to use incompatible LLMSpecificMessages`
+as an error, which is harmless. When Gemini answers after another provider's tool
+call, Pipecat gives that call the placeholder signature Google documents for this
+case.
+
+Only when every LLM fails does Riley say the fixed apology, and on the second
+failed turn in a row she hands over to a person. Without that the caller heard
+nothing, and with no speech the silence timer never started either.
+
+The OpenAI client that Pipecat uses for OpenAI, Groq and compatible servers, and
+Anthropic's client, retry a 429 or a server error twice on their own, for as long
+as the server's `retry-after` says, while the caller hears nothing. On Groq's free
+tier that held first words back 10 to 30 s. Every LLM with another after it in the
+chain doesn't retry, so the next one answers at once; the last one keeps its
+client's retries, cut off at the time budget.
 
 ### Spelling the surname
 
@@ -514,9 +541,11 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `OPENAI_COMPATIBLE_API_KEY` | | Optional. Leave it empty for a local server that doesn't check keys. |
 | `GEMINI_LLM_MODEL` | `gemini-3.6-flash` | Each provider has a model setting; see [.env.example](.env.example). |
 | `GROQ_REASONING_EFFORT` | `low` for GPT-OSS models | How long a Groq reasoning model thinks before it answers: `low`, `medium` or `high` (`none` or `default` for Qwen). Set it empty to send none, so Groq's own default applies. |
-| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini only. Tried once when the main model fails. Empty retries the main model. |
-| `LLM_TIMEOUT_SECS` | `5` | Gemini only. Wait for the LLM's first words before trying the fallback. |
-| `LLM_COOLDOWN_SECS` | `60` | Gemini only. After the main model times out or fails, ask the fallback first for this long. `0` turns it off. |
+| `LLM_FALLBACK_PROVIDER` | (none) | Another LLM provider for the same call when the main one fails: same names as `LLM_PROVIDER`, and it uses that provider's own key and model settings. See [When the LLM fails](#when-the-llm-fails). |
+| `LLM_FALLBACK_MODEL` | (that provider's model) | The fallback's model, when not that provider's own model setting. Needed to fall back to another model of the main provider. |
+| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | With Gemini as `LLM_PROVIDER`: a lighter model asked before any fallback provider. Empty skips it. |
+| `LLM_TIMEOUT_SECS` | `5` | Every provider. How long an LLM may go without a word before the next one is asked. |
+| `LLM_COOLDOWN_SECS` | `60` | After an LLM times out or fails, ask the others first for this long, doubling while it keeps failing. A 429 always rests it 5 minutes. `0` turns it off. |
 | `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
@@ -570,9 +599,20 @@ broke. The table gets updated from those reports.
 
 Things to know:
 
-- **The retry, fallback and cooldown layer is Gemini-only for now.** With the other
-  LLMs, a failed request gets no second attempt: Riley says the fixed apology, and
-  after a second failed turn in a row she hands the caller to a person (see
+- **Any provider can stand in for another mid-call.** Set `LLM_FALLBACK_PROVIDER`
+  and its key, for example:
+
+  ```
+  LLM_PROVIDER=gemini
+  LLM_FALLBACK_PROVIDER=groq
+  GROQ_API_KEY=your-groq-key
+  ```
+
+  When Gemini fails (its lighter model too), the same request goes to Groq, with
+  the conversation and the step's tools, and the call carries on. The bot refuses
+  to start if the fallback's key is missing, or if it is the main provider with the
+  same model. Without a fallback, a failed request gets the fixed apology, and a
+  second failed turn in a row goes to a person (see
   [When the LLM fails](#when-the-llm-fails)).
 - **Groq's free tier is for trying the bot, not for regular calls.** A booking call
   is about 10 LLM requests and uses about 20,000 to 30,000 tokens, so the free
@@ -758,8 +798,10 @@ or another provider (see [Providers](#providers-bring-your-own-key)).
   uninterruptible "please hold" speech. See [Real-call behavior](#real-call-behavior).
 - **Phase 3: phone (next).** A real number through Twilio, with the same call
   wiring; the transfer then dials the on-call number.
-- **Phase 4: reliability.** Scripted and simulated-caller evals in CI, call logs
-  with per-turn latency, and a demo recording.
+- **Phase 4: reliability (in progress).** A fallback LLM provider that takes over
+  mid-call when the main one fails (done; see [When the LLM fails](#when-the-llm-fails)).
+  Scripted and simulated-caller evals in CI, call logs with per-turn latency, and
+  a demo recording.
 
 ## Development
 
