@@ -11,7 +11,7 @@ from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.piper.tts import PiperTTSService
 
 from receptionist.config import Settings
-from receptionist.resilience import ResilientGoogleLLMService
+from receptionist.resilience import FallbackLLM, model_name
 from receptionist.services import STT_FINAL_TRANSCRIPT_WAIT_SECS, build_llm, build_stt, build_tts
 
 PROMPT = "You are a test receptionist."
@@ -23,7 +23,7 @@ def settings() -> Settings:
 
 
 def test_gemini_is_the_default_llm(settings):
-    llm = build_llm(settings, PROMPT)
+    llm = build_llm(settings, PROMPT).llms[0]
 
     assert isinstance(llm, GoogleLLMService)
     assert llm._settings.model == settings.gemini_llm_model
@@ -33,20 +33,26 @@ def test_gemini_is_the_default_llm(settings):
 def test_gemini_llm_recovers_through_the_fallback_model(settings):
     llm = build_llm(settings, PROMPT)
 
-    assert isinstance(llm, ResilientGoogleLLMService)
-    assert llm.attempt_models() == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
-    assert llm._stream_idle_timeout_secs == settings.llm_timeout_secs
+    assert isinstance(llm, FallbackLLM)
+    assert [model_name(m) for m in llm.attempt_order()] == [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert all(m._settings.system_instruction == PROMPT for m in llm.llms)
+    assert llm._timeout_secs == settings.llm_timeout_secs
     assert llm._cooldown_secs == settings.llm_cooldown_secs
+    # FallbackLLM times the attempts out; Pipecat's own stream timeout is off.
+    assert all(m._stream_idle_timeout_secs is None for m in llm.llms)
 
 
-def test_without_a_fallback_the_main_model_is_retried(settings):
+def test_without_a_fallback_model_gemini_is_asked_alone(settings):
     llm = build_llm(dataclasses.replace(settings, gemini_fallback_llm_model=None), PROMPT)
 
-    assert llm.attempt_models() == ["gemini-3.6-flash", "gemini-3.6-flash"]
+    assert [model_name(m) for m in llm.llms] == ["gemini-3.6-flash"]
 
 
 def test_groq_provider_builds_groq_llm(settings):
-    llm = build_llm(dataclasses.replace(settings, llm_provider="groq"), PROMPT)
+    llm = build_llm(dataclasses.replace(settings, llm_provider="groq"), PROMPT).llms[0]
 
     assert isinstance(llm, GroqLLMService)
     assert llm._settings.model == settings.groq_llm_model

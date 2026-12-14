@@ -39,6 +39,7 @@ from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
 from receptionist.call import build_call
 from receptionist.metrics import TTFBLogger
+from receptionist.resilience import FallbackLLM, llm_services
 
 
 @dataclass
@@ -202,7 +203,7 @@ class TextCall:
         self,
         business: Business,
         calendar: AsyncCalendar,
-        llm: LLMService,
+        llm: LLMService | FallbackLLM,
         *,
         tts: TTSService | None = None,
         call_id: str | None = None,
@@ -277,8 +278,9 @@ class TextCall:
         return self.flow_manager.state
 
     def _llm_ttfb(self) -> list[float]:
-        prefix = type(self.llm).__name__
-        return [v for name, vs in self.ttfb.ttfb.items() if name.startswith(prefix) for v in vs]
+        # Each LLM service labels its own metrics, whichever of them answered.
+        prefixes = tuple({type(service).__name__ for service in llm_services(self.llm)})
+        return [value for name, value in self.ttfb.in_order if name.startswith(prefixes)]
 
     async def say(self, text: str) -> Turn:
         """Send one caller turn and wait until the bot has finished answering it."""

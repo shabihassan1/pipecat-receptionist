@@ -21,6 +21,8 @@ class TTFBLogger(BaseObserver):
     def __init__(self) -> None:
         super().__init__(observe_every_push=False)
         self.ttfb: dict[str, list[float]] = defaultdict(list)
+        # Every value in the order it came, with the processor that reported it.
+        self.in_order: list[tuple[str, float]] = []
 
     async def on_push_frame(self, data: FramePushed) -> None:
         if not isinstance(data.frame, MetricsFrame):
@@ -29,6 +31,7 @@ class TTFBLogger(BaseObserver):
             # Services report a zero TTFB when a measurement is reset; skip those.
             if isinstance(item, TTFBMetricsData) and item.value > 0:
                 self.ttfb[item.processor].append(item.value)
+                self.in_order.append((item.processor, item.value))
                 model = f" ({item.model})" if item.model else ""
                 logger.info(f"TTFB {item.processor}{model}: {item.value:.3f}s")
 

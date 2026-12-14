@@ -27,6 +27,7 @@ from pipecat.audio.vad.vad_analyzer import VADAnalyzer
 from pipecat.flows import FlowManager, NodeEntered
 from pipecat.frames.frames import (
     ErrorFrame,
+    LLMContextFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TTSSpeakFrame,
@@ -56,7 +57,7 @@ from receptionist.booking.flow import BookingFlow
 from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
 from receptionist.ending import CallEnd
-from receptionist.resilience import FALLBACK_APOLOGY, ResilientGoogleLLMService
+from receptionist.resilience import FALLBACK_APOLOGY, FallbackLLM, llm_services
 from receptionist.silence import SilenceWatch
 from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy, default_start_strategies
 
@@ -113,7 +114,7 @@ def build_call(
     calendar: AsyncCalendar,
     call_id: str,
     *,
-    llm: LLMService,
+    llm: LLMService | FallbackLLM,
     tts: TTSService,
     transport_input: FrameProcessor,
     transport_output: FrameProcessor,
@@ -181,15 +182,27 @@ def build_call(
         global_functions=flow.global_functions(),
     )
 
-    @llm.event_handler("on_before_push_frame")
-    async def note_reply_words(llm, frame):
+    async def note_reply_words(service, frame):
         # Whether the model's current reply has words in it, for the tool
-        # handlers (see BookingFlow._stay). This event runs inside the LLM's
-        # own push, so the flag is set before any tool call of the reply runs.
+        # handlers (see BookingFlow._stay). This event runs inside the LLM
+        # service's own push, so the flag is set before any tool call of the
+        # reply runs. A reply that failed before its first sentence was never
+        # pushed, so it doesn't count.
         if isinstance(frame, LLMFullResponseStartFrame):
             flow.model_spoke = False
         elif isinstance(frame, LLMTextFrame) and frame.text.strip():
             flow.model_spoke = True
+
+    async def note_request(service, frame):
+        # A new request has said nothing yet. Its start frame is held back with
+        # its first sentence, and never pushed if the request fails.
+        if isinstance(frame, LLMContextFrame):
+            flow.model_spoke = False
+
+    services = llm_services(llm)
+    for service in services:
+        service.add_event_handler("on_before_process_frame", note_request)
+        service.add_event_handler("on_before_push_frame", note_reply_words)
 
     silence = SilenceWatch(rules.silence, worker, call_end)
     silence.attach(user_aggregator)
@@ -211,39 +224,27 @@ def build_call(
         node = await flow.transfer(flow_manager, "the AI receptionist kept failing")
         await flow_manager.set_node_from_config(node)
 
-    if isinstance(llm, ResilientGoogleLLMService):
+    @worker.event_handler("on_pipeline_error")
+    async def on_llm_error(worker, frame: ErrorFrame):
+        """Never leave the caller in silence when no LLM could answer.
 
-        async def before_apology() -> bool:
-            if not flow.note_failure("every model attempt failed"):
-                return True
-            # Hand over to a person instead of apologizing again. The node is
-            # set from a task: setting it here, inside the LLM's own request,
-            # would wait for frames that can't pass the LLM until it returns.
+        Pipecat's LLM services report a failed request (a 429, a server
+        error, a timeout) as an ErrorFrame and say nothing. FallbackLLM asks
+        the next LLM first (see receptionist/resilience.py); the error only
+        gets here when none is left. With no speech, the silence timer doesn't
+        start either, so the caller would wait until they spoke again. If the
+        reply had said nothing yet, Riley says a fixed apology, or on the
+        second failed turn in a row hands over to a person.
+        """
+        if frame.processor is not llm and frame.processor not in services:
+            return
+        if call_end.ending or flow.model_spoke:
+            return
+        logger.warning(f"No LLM could answer: {frame.error}")
+        if flow.note_failure("no LLM could answer"):
             llm.create_task(hand_over(), "hand_over")
-            return False
-
-        llm.before_apology = before_apology
-    else:
-
-        @worker.event_handler("on_pipeline_error")
-        async def on_llm_error(worker, frame: ErrorFrame):
-            """Every other provider: never leave the caller in silence.
-
-            Pipecat's LLM services report a failed request (a 429, a server
-            error, a timeout) as an ErrorFrame and say nothing. With no
-            speech, the silence timer doesn't start either, so the caller
-            would wait until they spoke again. If the reply had said nothing
-            yet, Riley says the same fixed apology as the Gemini layer, or on
-            the second failed turn in a row hands over to a person. There is
-            no retry or fallback model here; see the README.
-            """
-            if frame.processor is not llm or call_end.ending or flow.model_spoke:
-                return
-            logger.warning(f"The LLM request failed: {frame.error}")
-            if flow.note_failure("the LLM request failed"):
-                llm.create_task(hand_over(), "hand_over")
-            else:
-                await worker.queue_frame(TTSSpeakFrame(FALLBACK_APOLOGY))
+        else:
+            await worker.queue_frame(TTSSpeakFrame(FALLBACK_APOLOGY))
 
     return Call(
         business=business,

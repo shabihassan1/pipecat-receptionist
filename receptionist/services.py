@@ -14,6 +14,7 @@ from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
+from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GeminiTTSService
 from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.groq.stt import GroqSTTService
@@ -26,7 +27,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 
 from receptionist.config import LLMProvider, Settings, STTProvider, TTSProvider
-from receptionist.resilience import ResilientGoogleLLMService
+from receptionist.resilience import FallbackLLM
 
 # Gemini 3.8 TTS models and OpenAI's Realtime TTS take a style note separately
 # from the spoken text.
@@ -195,62 +196,53 @@ def build_tts(settings: Settings) -> TTSService:
 # --- LLM --------------------------------------------------------------------
 
 
-def _build_gemini_llm(settings: Settings, system_prompt: str) -> LLMService:
-    # A GoogleLLMService that retries a failed request on a fallback model,
-    # asks the fallback first for a while after the main model fails, and if
-    # every attempt fails says a short apology instead of going silent. See
-    # receptionist/resilience.py for why Pipecat's own service needs this.
-    # The other LLM providers don't have this layer yet.
-    return ResilientGoogleLLMService(
+def _build_gemini_llm(settings: Settings, system_prompt: str, model: str) -> LLMService:
+    # No stream timeout of its own: FallbackLLM times out every provider's
+    # attempts the same way (see receptionist/resilience.py).
+    return GoogleLLMService(
         api_key=_needs(settings.google_api_key, "gemini", "GOOGLE_API_KEY"),
-        fallback_model=settings.gemini_fallback_llm_model,
-        cooldown_secs=settings.llm_cooldown_secs,
-        stream_idle_timeout_secs=settings.llm_timeout_secs,
-        settings=ResilientGoogleLLMService.Settings(
-            model=settings.gemini_llm_model,
-            system_instruction=system_prompt,
-        ),
+        stream_idle_timeout_secs=None,
+        settings=GoogleLLMService.Settings(model=model, system_instruction=system_prompt),
     )
 
 
-def _build_groq_llm(settings: Settings, system_prompt: str) -> LLMService:
+def _build_groq_llm(settings: Settings, system_prompt: str, model: str) -> LLMService:
+    effort = (
+        settings.groq_reasoning_effort
+        if model == settings.groq_llm_model
+        else settings.groq_fallback_reasoning_effort
+    )
     llm = GroqLLMService(
         api_key=_needs(settings.groq_api_key, "groq", "GROQ_API_KEY"),
         settings=GroqLLMService.Settings(
-            model=settings.groq_llm_model,
+            model=model,
             system_instruction=system_prompt,
             # None sends no reasoning_effort, so Groq's default for the model applies.
-            reasoning_effort=settings.groq_reasoning_effort,
+            reasoning_effort=effort,
         ),
     )
     # The call flow sends each step's instructions as a "developer" message.
     # GPT-OSS accepts that role; Qwen's chat template on Groq rejects the whole
     # request ("Unexpected message role"), so other models get "user" messages.
-    llm.supports_developer_role = settings.groq_llm_model.startswith("openai/gpt-oss")
+    llm.supports_developer_role = model.startswith("openai/gpt-oss")
     return llm
 
 
-def _build_openai_llm(settings: Settings, system_prompt: str) -> LLMService:
+def _build_openai_llm(settings: Settings, system_prompt: str, model: str) -> LLMService:
     return OpenAILLMService(
         api_key=_needs(settings.openai_api_key, "openai", "OPENAI_API_KEY"),
-        settings=OpenAILLMService.Settings(
-            model=settings.openai_llm_model,
-            system_instruction=system_prompt,
-        ),
+        settings=OpenAILLMService.Settings(model=model, system_instruction=system_prompt),
     )
 
 
-def _build_anthropic_llm(settings: Settings, system_prompt: str) -> LLMService:
+def _build_anthropic_llm(settings: Settings, system_prompt: str, model: str) -> LLMService:
     return AnthropicLLMService(
         api_key=_needs(settings.anthropic_api_key, "anthropic", "ANTHROPIC_API_KEY"),
-        settings=AnthropicLLMService.Settings(
-            model=settings.anthropic_llm_model,
-            system_instruction=system_prompt,
-        ),
+        settings=AnthropicLLMService.Settings(model=model, system_instruction=system_prompt),
     )
 
 
-def _build_openai_compatible_llm(settings: Settings, system_prompt: str) -> LLMService:
+def _build_openai_compatible_llm(settings: Settings, system_prompt: str, model: str) -> LLMService:
     # Any server with an OpenAI-style chat completions API: OpenRouter,
     # Together, Fireworks, or a local Ollama or vLLM server.
     provider = "openai-compatible"
@@ -260,7 +252,7 @@ def _build_openai_compatible_llm(settings: Settings, system_prompt: str) -> LLMS
             settings.openai_compatible_base_url, provider, "OPENAI_COMPATIBLE_BASE_URL"
         ),
         settings=OpenAILLMService.Settings(
-            model=_needs(settings.openai_compatible_model, provider, "OPENAI_COMPATIBLE_MODEL"),
+            model=_needs(model, provider, "OPENAI_COMPATIBLE_MODEL"),
             system_instruction=system_prompt,
         ),
     )
@@ -271,7 +263,7 @@ def _build_openai_compatible_llm(settings: Settings, system_prompt: str) -> LLMS
     return llm
 
 
-_LLM_BUILDERS: dict[LLMProvider, Callable[[Settings, str], LLMService]] = {
+_LLM_BUILDERS: dict[LLMProvider, Callable[[Settings, str, str], LLMService]] = {
     "gemini": _build_gemini_llm,
     "groq": _build_groq_llm,
     "openai": _build_openai_llm,
@@ -280,10 +272,36 @@ _LLM_BUILDERS: dict[LLMProvider, Callable[[Settings, str], LLMService]] = {
 }
 
 
-def build_llm(settings: Settings, system_prompt: str) -> LLMService:
-    """Build the LLM for ``settings.llm_provider`` with the given system prompt."""
-    try:
-        builder = _LLM_BUILDERS[settings.llm_provider]
-    except KeyError:
-        raise ValueError(f"Unknown LLM provider: {settings.llm_provider!r}") from None
-    return builder(settings, system_prompt)
+def _fail_fast(llm: LLMService) -> None:
+    """Stop the provider's SDK from retrying a failed request on its own.
+
+    The OpenAI SDK (OpenAI, Groq, compatible servers) and Anthropic's retry a
+    429 or a server error twice, waiting up to about 20 s in all, with nothing
+    said to the caller. With another LLM to ask, asking it at once is better.
+    Google's SDK doesn't retry unless told to.
+    """
+    if isinstance(llm, (OpenAILLMService, AnthropicLLMService)):
+        llm._client = llm._client.with_options(max_retries=0)
+
+
+def build_llm(settings: Settings, system_prompt: str) -> FallbackLLM:
+    """Build the LLMs of ``settings.llm_chain``, asked in turn until one answers.
+
+    With one LLM in the chain, it still gets the timeout, and the apology
+    when it fails (see receptionist/resilience.py and receptionist/call.py).
+    """
+    llms = []
+    for provider, model in settings.llm_chain:
+        try:
+            builder = _LLM_BUILDERS[provider]
+        except KeyError:
+            raise ValueError(f"Unknown LLM provider: {provider!r}") from None
+        llms.append(builder(settings, system_prompt, model))
+    # Every LLM with another after it fails fast; the last keeps its SDK's retries.
+    for llm in llms[:-1]:
+        _fail_fast(llm)
+    return FallbackLLM(
+        llms,
+        timeout_secs=settings.llm_timeout_secs,
+        cooldown_secs=settings.llm_cooldown_secs,
+    )

@@ -16,7 +16,7 @@ from pipecat.services.openai.tts import OpenAIRealtimeTTSService
 from pipecat.services.stt_latency import DEEPGRAM_TTFS_P99, GROQ_TTFS_P99
 
 from receptionist.config import Settings
-from receptionist.resilience import ResilientGoogleLLMService
+from receptionist.resilience import FallbackLLM
 from receptionist.services import (
     NO_API_KEY,
     STT_FINAL_TRANSCRIPT_WAIT_SECS,
@@ -28,6 +28,11 @@ from receptionist.services import (
 
 PROMPT = "You are a test receptionist."
 DEFAULTS = Settings()
+
+
+def main_llm(settings: Settings, prompt: str):
+    """The main LLM service of the chain the settings build."""
+    return build_llm(settings, prompt).llms[0]
 
 
 @pytest.fixture
@@ -103,7 +108,7 @@ def test_unknown_stt_provider_fails(settings):
 
 
 def test_openai_llm(settings):
-    llm = build_llm(dataclasses.replace(settings, llm_provider="openai"), PROMPT)
+    llm = main_llm(dataclasses.replace(settings, llm_provider="openai"), PROMPT)
 
     assert isinstance(llm, OpenAILLMService)
     assert llm._settings.model == "gpt-4.1"
@@ -113,7 +118,7 @@ def test_openai_llm(settings):
 
 
 def test_anthropic_llm(settings):
-    llm = build_llm(dataclasses.replace(settings, llm_provider="anthropic"), PROMPT)
+    llm = main_llm(dataclasses.replace(settings, llm_provider="anthropic"), PROMPT)
 
     assert isinstance(llm, AnthropicLLMService)
     assert llm._settings.model == "claude-sonnet-4-6"
@@ -121,10 +126,13 @@ def test_anthropic_llm(settings):
     assert llm._client.api_key == "test-anthropic"
 
 
-def test_only_gemini_has_the_fallback_layer(settings):
+def test_every_provider_gets_the_fallback_layer(settings):
+    # Alone, it still times out a stalled request and apologizes for it.
     for provider in ("groq", "openai", "anthropic"):
         llm = build_llm(dataclasses.replace(settings, llm_provider=provider), PROMPT)
-        assert not isinstance(llm, ResilientGoogleLLMService)
+        assert isinstance(llm, FallbackLLM)
+        assert len(llm.llms) == 1
+        assert llm._timeout_secs == settings.llm_timeout_secs
 
 
 @pytest.fixture
@@ -138,7 +146,7 @@ def compatible(settings) -> Settings:
 
 
 def test_openai_compatible_llm(compatible):
-    llm = build_llm(compatible, PROMPT)
+    llm = main_llm(compatible, PROMPT)
 
     assert isinstance(llm, OpenAILLMService)
     assert llm._settings.model == "llama3.2"
@@ -149,7 +157,7 @@ def test_openai_compatible_llm(compatible):
 def test_openai_compatible_without_a_key_never_sends_the_openai_key(compatible, monkeypatch):
     # The OpenAI client would read OPENAI_API_KEY from the environment.
     monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key")
-    llm = build_llm(compatible, PROMPT)
+    llm = main_llm(compatible, PROMPT)
 
     assert llm._client.api_key == NO_API_KEY
     assert llm._client.api_key not in ("env-openai-key", "test-openai")
@@ -158,17 +166,17 @@ def test_openai_compatible_without_a_key_never_sends_the_openai_key(compatible, 
 def test_openai_compatible_sends_step_instructions_as_user_messages(compatible):
     # The call flow sends each step's instructions as a "developer" message, a
     # role many OpenAI-compatible servers don't accept.
-    assert build_llm(compatible, PROMPT).supports_developer_role is False
+    assert main_llm(compatible, PROMPT).supports_developer_role is False
 
 
 def test_openai_itself_keeps_the_developer_role(settings):
-    assert build_llm(
+    assert main_llm(
         dataclasses.replace(settings, llm_provider="openai"), PROMPT
     ).supports_developer_role
 
 
 def test_openai_compatible_with_a_key(compatible):
-    llm = build_llm(dataclasses.replace(compatible, openai_compatible_api_key="c"), PROMPT)
+    llm = main_llm(dataclasses.replace(compatible, openai_compatible_api_key="c"), PROMPT)
 
     assert llm._client.api_key == "c"
 
@@ -182,7 +190,7 @@ def test_openai_compatible_with_a_key(compatible):
 )
 def test_openai_compatible_needs_a_server_and_a_model(compatible, field, var):
     with pytest.raises(ValueError, match=var):
-        build_llm(dataclasses.replace(compatible, **{field: None}), PROMPT)
+        main_llm(dataclasses.replace(compatible, **{field: None}), PROMPT)
 
 
 @pytest.mark.parametrize(
@@ -197,7 +205,7 @@ def test_llm_without_key_fails(settings, provider, key_field, key_var):
     no_key = dataclasses.replace(settings, llm_provider=provider, **{key_field: None})
 
     with pytest.raises(ValueError, match=key_var):
-        build_llm(no_key, PROMPT)
+        main_llm(no_key, PROMPT)
 
 
 # --- Text-to-speech ---------------------------------------------------------
@@ -263,7 +271,7 @@ def test_defaults_match_pipecats_own():
 
 @pytest.mark.parametrize("effort", ["low", None])
 def test_groq_gets_its_reasoning_effort(settings, effort):
-    llm = build_llm(
+    llm = main_llm(
         dataclasses.replace(settings, llm_provider="groq", groq_reasoning_effort=effort), "prompt"
     )
 
@@ -276,4 +284,4 @@ def test_groq_gets_its_reasoning_effort(settings, effort):
 def test_groq_sends_developer_messages_only_to_models_that_take_them(settings, model, developer):
     groq = dataclasses.replace(settings, llm_provider="groq", groq_llm_model=model)
 
-    assert build_llm(groq, "prompt").supports_developer_role is developer
+    assert main_llm(groq, "prompt").supports_developer_role is developer

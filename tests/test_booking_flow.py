@@ -1,7 +1,7 @@
 """Whole calls, scripted end to end, with no API key.
 
 The model is scripted (see ``scripted_llm.py``); everything else is real: the
-Gemini service with its retry layer, Pipecat Flows, the tool handlers and a
+Gemini service with its fallback chain, Pipecat Flows, the tool handlers and a
 SQLite calendar on disk. Each test walks one path through the call and then
 checks the calendar itself, not just what the bot said.
 """

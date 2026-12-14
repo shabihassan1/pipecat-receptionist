@@ -1,275 +1,586 @@
 """Keeping the caller from hearing silence when the LLM fails.
 
-WORKAROUND for Pipecat 1.18. ``GoogleLLMService._process_context`` catches any
-API error, including a 503 UNAVAILABLE ("high demand") raised in the middle of
-a streamed response, pushes it as a non-fatal ``ErrorFrame`` and ends the
-response. Nothing retries it:
+``FallbackLLM`` puts one or more LLM services, from any providers, where the
+LLM goes in the pipeline. The first is the main one; the others are asked, in
+order, when the one before them fails. For example Gemini's main model, then
+a lighter Gemini model, then Groq. It is Pipecat's ``LLMSwitcher`` with a
+policy of its own, because Pipecat 1.18 has no failover that suits a call:
 
-- ``retry_on_timeout`` only re-issues a request whose first chunk never
-  arrives. It does not cover errors, or anything after the first chunk.
-- ``ServiceSwitcher`` with ``ServiceSwitcherStrategyFailover`` only fails over
-  when the error makes the service unusable (a permanent category such as
-  authentication). A 503 is classified as a transient server error, so the
-  switcher keeps the same service, and in any case it never replays the
-  request that failed.
+- ``ServiceSwitcherStrategyFailover`` only switches when an error leaves the
+  service unusable for good (bad credentials, a malformed request). A 503
+  "high demand", a 429 or a timeout counts as transient, so it stays on the
+  failing service.
+- Nothing replays the request that failed. Even after a switch, the turn that
+  failed gets no answer, and the caller hears silence.
+- The services report the failure only after streaming whatever text came
+  before it. On the first live call the caller heard "I am" and then nothing.
 
-So the caller hears whatever text had streamed before the error (on the first
-live call: "I am") and then nothing. ``ResilientGoogleLLMService`` handles that
-here, in the bot, without changing Pipecat:
+So, for every request (one ``LLMContextFrame``):
 
-1. Streamed text is held back until a sentence is complete. TTS waits for a
-   full sentence before speaking anyway, so this costs no audible delay, and a
-   failure never leaves half a sentence for TTS to speak. A failure before the
-   first sentence has produced nothing the caller heard.
-2. If the request fails before that point (an error or a stall past the
-   timeout), it is sent once more to a fallback model. The attempts share a
-   time budget of twice the per-attempt timeout: the last one gets whatever is
-   left, so a main model that fails fast leaves the fallback more time rather
-   than ending in an early apology.
-3. A failed main model is put aside for a while (a cooldown), so the next
-   turns ask the fallback first instead of paying for another stall. Free-tier
-   Gemini can stall on almost every request for minutes at a time, and each
-   stall costs the caller the full timeout in silence. A 429 (quota or rate
-   limit) rests the main model for five minutes, since quotas don't refill in
-   seconds. A timeout or server error rests it for one minute, doubling while
-   it keeps failing, up to five minutes. When the cooldown ends, the main
-   model is asked first again, and one good answer from it clears the record.
-4. If every attempt fails, the bot says a short fixed apology that takes the
-   blame, so the caller knows to repeat themselves. ``before_apology`` is
-   asked first: when the bot has failed the caller once too often, the call
-   is handed to a person instead, and their "please hold" replaces it.
+1. Each service's reply is held back until a sentence is complete
+   (``AttemptGuard``, an extension on each service). TTS waits for a full
+   sentence anyway, so this costs no audible delay, and a failure never leaves
+   half a sentence for TTS to speak. A failure before the first sentence has
+   produced nothing the caller heard.
+2. If the request fails before that point (a timeout, a connection error, a
+   408, 429 or server error, or an error that leaves the service unusable),
+   the same request goes to the next service, with the same context and
+   tools. The caller hears only the answer that worked, with no apology.
+   Every service is asked at most once per request. The attempts share a time
+   budget of one timeout per service: the last one gets whatever is left, so
+   a service that fails fast leaves the next more time.
+3. A service that failed is put aside for a while (a cooldown), so the next
+   requests ask the others first instead of paying for another failure. A 429
+   (quota or rate limit) rests it for five minutes, since quotas don't refill
+   in seconds. A timeout or server error rests it for one minute, doubling
+   while it keeps failing, up to five minutes. When the cooldown ends it is
+   asked first again, and one good answer from it clears its record.
+4. If every service fails, the error reaches the pipeline, and the call says
+   a short fixed apology or hands over to a person (see ``call.py``).
 5. A failure after the first sentence was released ends the reply after the
    last complete sentence: the caller has heard something whole, and starting
-   the answer again would be worse than stopping.
+   the answer again elsewhere would be worse than stopping.
 
-Remove this once Pipecat retries transient LLM errors itself.
+Remove this once Pipecat fails over on transient LLM errors and replays the
+request itself.
 """
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 
+import anthropic
+import openai
 from google.api_core.exceptions import DeadlineExceeded
-from google.genai.errors import APIError, ClientError, ServerError
-from google.genai.types import Candidate, Content, GenerateContentResponse, Part
+from google.genai.errors import APIError
 from loguru import logger
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.google.llm import GoogleLLMService
+from pipecat.frames.frames import (
+    ErrorFrame,
+    Frame,
+    FunctionCallInProgressFrame,
+    FunctionCallsStartedFrame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    LLMThoughtEndFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
+    LLMUpdateSettingsFrame,
+    ManuallySwitchServiceFrame,
+    SystemFrame,
+)
+from pipecat.pipeline.llm_switcher import LLMSwitcher
+from pipecat.pipeline.service_switcher import ServiceSwitcherStrategyManual
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.base_llm_extension import BaseLLMExtension
+from pipecat.services.llm_service import LLMService
+from pipecat.utils.errors import ErrorCategory, extract_http_status_code
 from pipecat.utils.string import match_endofsentence
 
-# Said when no model could answer. Short, it takes the blame (the caller was
+# Said when no LLM could answer. Short, it takes the blame (the caller was
 # clear; the bot failed), and it tells the caller what to do.
 FALLBACK_APOLOGY = "Sorry, I'm having trouble on my end. Could you say that once more?"
 
-# HTTP statuses worth another attempt: timeouts, rate limits and server errors.
-_RETRYABLE_CLIENT_CODES = frozenset({408, 429})
-
-# After a 429 on the main model, how long to send requests to the fallback first.
+# How long a service may go without producing anything, before its first
+# words and between them, before the attempt counts as failed.
+TIMEOUT_SECS = 5.0
+# After a 429 from a service, how long to ask the others first.
 QUOTA_COOLDOWN_SECS = 300.0
-# After a timeout or server error on the main model, how long to send requests
-# to the fallback first. Doubles with each further failure, up to the maximum.
+# After a timeout or server error from a service, how long to ask the others
+# first. Doubles with each further failure in a row, up to the maximum.
 COOLDOWN_SECS = 60.0
 MAX_COOLDOWN_SECS = 300.0
 
+# HTTP statuses worth another attempt: timeouts, rate limits and server errors.
+_RETRYABLE_STATUSES = frozenset({408, 429})
+_CONNECTION_ERRORS = (
+    TimeoutError,
+    DeadlineExceeded,
+    ConnectionError,
+    socket.gaierror,
+    # The OpenAI SDK (OpenAI, Groq, compatible servers) and Anthropic's raise
+    # their own, for timeouts too.
+    openai.APIConnectionError,
+    anthropic.APIConnectionError,
+)
+_RETRYABLE_CATEGORIES = frozenset(
+    {
+        ErrorCategory.CONNECTIVITY,
+        ErrorCategory.SERVER,
+        ErrorCategory.RATE_LIMIT,
+        ErrorCategory.QUOTA,
+    }
+)
+_QUOTA_CATEGORIES = frozenset({ErrorCategory.RATE_LIMIT, ErrorCategory.QUOTA})
+# What an inference streams out. Anything else a service pushes (fixed
+# speech it forwards, say) is not part of a reply.
+_REPLY_FRAMES = (
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
+    LLMThoughtEndFrame,
+)
 
-def is_retryable(error: BaseException) -> bool:
-    """Whether a failed request might succeed if sent again, possibly to another model."""
-    if isinstance(error, ServerError):
-        return True
-    if isinstance(error, ClientError):
-        return error.code in _RETRYABLE_CLIENT_CODES
+
+def _status(error: BaseException) -> int | None:
     if isinstance(error, APIError):
-        return False
-    return isinstance(error, (TimeoutError, DeadlineExceeded, ConnectionError, socket.gaierror))
+        return error.code
+    return extract_http_status_code(error)
 
 
-def _is_quota_error(error: BaseException) -> bool:
-    return isinstance(error, ClientError) and error.code == 429
+def is_retryable(error: BaseException | None, category: ErrorCategory | None = None) -> bool:
+    """Whether a failed request might succeed if sent again, to another service or model."""
+    if error is not None:
+        if isinstance(error, _CONNECTION_ERRORS):
+            return True
+        status = _status(error)
+        if status is not None:
+            return status in _RETRYABLE_STATUSES or 500 <= status < 600
+    return category in _RETRYABLE_CATEGORIES
 
 
-def _short(error: BaseException) -> str:
+def _is_quota_error(error: BaseException | None, category: ErrorCategory | None) -> bool:
+    return (error is not None and _status(error) == 429) or category in _QUOTA_CATEGORIES
+
+
+def _short(error: BaseException | None) -> str:
     """A one-line description of an API error, without the full JSON body."""
+    if error is None:
+        return "no error recorded"
     if isinstance(error, APIError):
         return f"{error.code} {error.status}"
+    status = _status(error)
+    if status is not None:
+        return f"{status} {type(error).__name__}"
     return f"{type(error).__name__}: {error}"
 
 
-def _spoken_text(chunk: GenerateContentResponse) -> str:
-    """The answer text in a streamed chunk, leaving out thoughts."""
-    text = ""
-    for candidate in chunk.candidates or []:
-        if candidate.content and candidate.content.parts:
-            for part in candidate.content.parts:
-                if part.text and not part.thought:
-                    text += part.text
-    return text
+def model_name(llm: LLMService) -> str:
+    """The model an LLM service asks, as configured."""
+    return str(llm._settings.model)
 
 
-def _text_chunk(text: str) -> GenerateContentResponse:
-    """A chunk carrying fixed text, shaped like one the API streams."""
-    return GenerateContentResponse(
-        candidates=[Candidate(content=Content(role="model", parts=[Part(text=text)]))]
-    )
+def llm_services(llm: FrameProcessor) -> list[LLMService]:
+    """The LLM services behind what sits where the LLM goes in the pipeline."""
+    if isinstance(llm, LLMSwitcher):
+        return list(llm.llms)
+    return [llm]  # type: ignore[list-item]
 
 
-class ResilientGoogleLLMService(GoogleLLMService):
-    """``GoogleLLMService`` that retries a failed request and never ends in silence.
+@dataclass
+class _AttemptTimeoutFrame(SystemFrame):
+    """Queued to a service by its guard when the service's attempt stalls.
 
-    See the module docstring for why this exists and how it behaves.
+    A system frame, so the service handles it at once on its input task,
+    apart from the inference it is there to stop.
+    """
+
+    context_frame: LLMContextFrame | None = None
+
+
+@dataclass
+class _Attempt:
+    """One service answering one request."""
+
+    context_frame: LLMContextFrame
+    # How long the service may go without producing anything; None for ever.
+    window: float | None
+    last_activity: float
+    # Frames held back until a sentence is complete.
+    held: list[Frame] = field(default_factory=list)
+    held_text: str = ""
+    # Whether any of the reply has gone on to TTS. Past that point a failure
+    # can't be answered by another service.
+    released: bool = False
+    # Whether the reply's end frame went on.
+    ended: bool = False
+    watchdog: asyncio.Task | None = None
+
+
+class AttemptGuard(BaseLLMExtension):
+    """Holds a service's reply until a sentence is complete, and reports its failures.
+
+    One is attached to each service a ``FallbackLLM`` holds. Being an
+    extension, it sees what any provider's service streams, the same way:
+    the frames the service pushes, and the error it reports when a request
+    fails. It times out an attempt that stalls, since most providers' services
+    would wait for minutes.
+    """
+
+    # Closest to the service, so it sees the frames as the service pushed them.
+    order = -10
+
+    def __init__(self, fallback: FallbackLLM, **kwargs):
+        super().__init__(**kwargs)
+        self._fallback = fallback
+        self._attempt: _Attempt | None = None
+        # An attempt that failed or was interrupted, whose last frames may still
+        # be on their way out of the service.
+        self._dying: _Attempt | None = None
+
+    @property
+    def _service(self) -> LLMService:
+        service = self.attached_service
+        assert service is not None, "the guard is used before its service is set up"
+        return service
+
+    async def cleanup(self):
+        await super().cleanup()
+        for attempt in (self._attempt, self._dying):
+            if attempt:
+                await self._disarm(attempt)
+
+    # --- What comes in -------------------------------------------------------
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, LLMContextFrame) and not frame.speculation:
+            await self._begin(frame)
+        elif isinstance(frame, _AttemptTimeoutFrame):
+            await self._timed_out(frame.context_frame)
+        elif isinstance(frame, InterruptionFrame) and self._attempt:
+            # The caller talked over the reply: Pipecat stops the inference.
+            await self._end(self._attempt)
+
+    async def _begin(self, frame: LLMContextFrame) -> None:
+        if self._attempt:
+            await self._end(self._attempt)
+        self._dying = None
+        window = self._fallback.attempt_started(self._service, frame)
+        attempt = _Attempt(frame, window, last_activity=_now())
+        self._attempt = attempt
+        if window:
+            attempt.watchdog = self.create_task(self._watch(attempt), "llm_attempt_watchdog")
+
+    async def _watch(self, attempt: _Attempt) -> None:
+        assert attempt.window
+        while (remaining := attempt.last_activity + attempt.window - _now()) > 0:
+            await asyncio.sleep(remaining)
+        attempt.watchdog = None
+        await self.queue_frame(_AttemptTimeoutFrame(context_frame=attempt.context_frame))
+
+    async def _timed_out(self, context_frame: LLMContextFrame | None) -> None:
+        attempt = self._attempt
+        if attempt is None or attempt.context_frame is not context_frame:
+            return
+        error = TimeoutError(f"no reply from the LLM for {attempt.window:.1f}s")
+        taken_over = await self._fail(attempt, error, ErrorCategory.CONNECTIVITY)
+        # Stop the stalled inference. Whatever it was still going to push is
+        # dropped; nothing more comes once this returns.
+        await self.cancel_inference_in_progress(context_frame)
+        if attempt.released and not attempt.ended:
+            attempt.ended = True
+            await self.push_frame(LLMFullResponseEndFrame())
+        if self._dying is attempt:
+            self._dying = None
+        if not taken_over:
+            # Report it as the service's own error, so the call apologizes if
+            # nothing was said. It passes the guard: the attempt is over.
+            await self._service.push_error(error_msg=f"LLM timed out: {error}", exception=error)
+
+    # --- What goes out -------------------------------------------------------
+
+    async def filter_push_frame(self, frame: Frame, direction: FrameDirection) -> list[Frame]:
+        if isinstance(frame, _AttemptTimeoutFrame):
+            return []
+        if direction == FrameDirection.UPSTREAM:
+            if isinstance(frame, ErrorFrame):
+                return await self._on_error(frame)
+            return [frame]
+
+        attempt = self._attempt
+        if attempt is None:
+            return self._after_attempt(frame)
+        if isinstance(frame, SystemFrame):
+            if isinstance(frame, FunctionCallsStartedFrame):
+                # The model answered with a tool call. Tools take as long as
+                # they take, and a request that ran one can't be sent again.
+                await self._disarm(attempt)
+                attempt.released = True
+                return [*self._release(attempt), frame]
+            return [frame]
+
+        attempt.last_activity = _now()
+        if isinstance(frame, LLMFullResponseEndFrame):
+            attempt.ended = True
+            await self._end(attempt)
+            self._dying = None
+            await self._fallback.attempt_succeeded(self._service, attempt.context_frame)
+            return [*self._release(attempt), frame]
+        if isinstance(frame, FunctionCallInProgressFrame):
+            await self._disarm(attempt)
+            attempt.released = True
+            return [*self._release(attempt), frame]
+        attempt.held.append(frame)
+        if isinstance(frame, LLMTextFrame):
+            attempt.held_text += frame.text
+            if match_endofsentence(attempt.held_text):
+                # A complete sentence: safe to let TTS speak it.
+                return self._release(attempt)
+        return []
+
+    def _after_attempt(self, frame: Frame) -> list[Frame]:
+        """A frame pushed with no attempt going: a dying attempt's last, or anything else."""
+        dying = self._dying
+        if dying is None:
+            return [frame]
+        if isinstance(frame, LLMFullResponseEndFrame):
+            self._dying = None
+            # The caller heard part of the reply, so it ends as usual; if they
+            # heard none of it, its start never went out either.
+            if dying.released and not dying.ended:
+                dying.ended = True
+                return [frame]
+            return []
+        if isinstance(frame, _REPLY_FRAMES):
+            return []
+        return [frame]
+
+    def _release(self, attempt: _Attempt) -> list[Frame]:
+        frames, attempt.held, attempt.held_text = attempt.held, [], ""
+        if frames:
+            attempt.released = True
+        return frames
+
+    async def _on_error(self, frame: ErrorFrame) -> list[Frame]:
+        attempt = self._attempt
+        if (
+            attempt is None
+            or frame.fatal
+            or frame.processor is not self._service
+            or frame.category is ErrorCategory.APPLICATION
+            or not (is_retryable(frame.exception, frame.category) or not self._service.is_usable)
+        ):
+            # Not a failed request of this service's: a tool's error, say.
+            return [frame]
+        taken_over = await self._fail(attempt, frame.exception, frame.category)
+        # Another service is answering, so the error goes no further.
+        return [] if taken_over else [frame]
+
+    async def _fail(
+        self, attempt: _Attempt, error: BaseException | None, category: ErrorCategory | None
+    ) -> bool:
+        """End a failed attempt. Returns whether another service took the request over."""
+        await self._end(attempt)
+        # The unfinished sentence is never spoken.
+        attempt.held, attempt.held_text = [], ""
+        return await self._fallback.attempt_failed(
+            self._service, attempt.context_frame, error, category, released=attempt.released
+        )
+
+    async def _end(self, attempt: _Attempt) -> None:
+        await self._disarm(attempt)
+        if self._attempt is attempt:
+            self._attempt = None
+            if not attempt.ended:
+                self._dying = attempt
+
+    async def _disarm(self, attempt: _Attempt) -> None:
+        task, attempt.watchdog = attempt.watchdog, None
+        if task and task is not asyncio.current_task():
+            await self.cancel_task(task)
+
+
+def _now() -> float:
+    return asyncio.get_running_loop().time()
+
+
+@dataclass
+class _Request:
+    """One request, as the services have been asked it."""
+
+    # The frame that asked it, and the copies sent to the other services.
+    frame_ids: set[int]
+    # The services to ask, in order.
+    order: list[LLMService]
+    asked: list[LLMService] = field(default_factory=list)
+    deadline: float | None = None
+
+
+class FallbackLLM(LLMSwitcher):
+    """LLM services from any providers, asked in turn until one answers.
+
+    See the module docstring for why this exists and how it behaves. It goes
+    where an LLM goes in the pipeline, and Pipecat Flows takes it as its LLM.
     """
 
     def __init__(
         self,
+        llms: Sequence[LLMService],
         *,
-        fallback_model: str | None = None,
-        apology: str = FALLBACK_APOLOGY,
-        quota_cooldown_secs: float = QUOTA_COOLDOWN_SECS,
+        timeout_secs: float | None = TIMEOUT_SECS,
         cooldown_secs: float = COOLDOWN_SECS,
+        quota_cooldown_secs: float = QUOTA_COOLDOWN_SECS,
         max_cooldown_secs: float = MAX_COOLDOWN_SECS,
-        **kwargs,
     ):
-        """Initialize the service.
+        """Initialize the fallback chain.
 
         Args:
-            fallback_model: Model for the second attempt when the first fails.
-                ``None`` retries the main model once instead.
-            apology: What to say when every attempt fails.
-            quota_cooldown_secs: After a 429 from the main model, how long to try
-                the fallback model first.
-            cooldown_secs: After a timeout or server error from the main model,
-                how long to try the fallback model first. Doubles with each
-                further failure in a row. 0 always tries the main model first.
+            llms: The services to ask, the main one first. Each is asked at
+                most once per request.
+            timeout_secs: How long a service may go without producing
+                anything before its attempt fails. ``None`` waits for ever.
+            cooldown_secs: After a timeout or server error from a service, how
+                long to ask the others first. Doubles with each further failure
+                in a row. 0 always asks in the configured order.
+            quota_cooldown_secs: After a 429 from a service, how long to ask
+                the others first.
             max_cooldown_secs: The most that ``cooldown_secs`` doubles up to.
-            **kwargs: Passed to ``GoogleLLMService``.
         """
-        super().__init__(**kwargs)
-        self._fallback_model = fallback_model
-        self._apology = apology
-        self._quota_cooldown_secs = quota_cooldown_secs
+        if not llms:
+            raise ValueError("FallbackLLM needs at least one LLM service")
+        super().__init__(list(llms), strategy_type=ServiceSwitcherStrategyManual)
+        for llm in llms:
+            llm.add_extension(AttemptGuard(self))
+        self._timeout_secs = timeout_secs or None
         self._cooldown_secs = cooldown_secs
+        self._quota_cooldown_secs = quota_cooldown_secs
         self._max_cooldown_secs = max(max_cooldown_secs, cooldown_secs)
         # The clock for cooldowns and the time budget; tests replace it.
         self._clock = time.monotonic
-        self._main_model_resting_until = 0.0
-        # Failures of the main model since it last answered.
-        self._main_model_failures = 0
-        # Which model produced the last reply, or None if none did.
-        self.last_reply_model: str | None = None
-        # The per-attempt wait for the first chunk, as configured.
-        self._attempt_timeout_secs = self._stream_idle_timeout_secs
-        # Called when every attempt failed, before the apology. Returns whether
-        # to say it; see the module docstring.
-        self.before_apology: Callable[[], Awaitable[bool]] | None = None
+        self._resting_until = [0.0] * len(llms)
+        # Failures of each service since it last answered.
+        self._failures = [0] * len(llms)
+        self._request: _Request | None = None
+        # The service that gave the last reply, or None if none did.
+        self.last_reply_llm: LLMService | None = None
 
-    def attempt_models(self) -> list[str]:
-        """The models to try for the next request, in order."""
-        main = str(self._settings.model)
-        fallback = self._fallback_model or main
-        if fallback != main and self._clock() < self._main_model_resting_until:
-            return [fallback, main]
-        return [main, fallback]
+    @property
+    def last_reply_model(self) -> str | None:
+        """The model that gave the last reply, or None if none did."""
+        return model_name(self.last_reply_llm) if self.last_reply_llm else None
 
-    def _rest_main_model(self, main: str, error: BaseException) -> None:
-        """Ask the fallback first for a while, after the main model failed."""
-        self._main_model_failures += 1
-        if not self._fallback_model or self._fallback_model == main:
+    def attempt_order(self) -> list[LLMService]:
+        """The services to ask for the next request, in order: the rested ones first."""
+        now = self._clock()
+        usable = [llm for llm in self.llms if llm.is_usable] or list(self.llms)
+        ready = [llm for llm in usable if self._resting_until[self._index(llm)] <= now]
+        return ready + [llm for llm in usable if llm not in ready]
+
+    def _index(self, llm: LLMService) -> int:
+        return next(i for i, member in enumerate(self.llms) if member is llm)
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, LLMContextFrame) and not frame.speculation:
+            await self._start_request(frame)
+        elif (
+            isinstance(frame, LLMUpdateSettingsFrame)
+            and frame.service is None
+            and frame.delta is not None
+            and set(frame.delta.given_fields()) <= {"system_instruction"}
+        ):
+            # Pipecat Flows sets each step's system instruction this way. Every
+            # service needs it, not only the one asked now.
+            frame.reach_inactive_services = True
+        await super().process_frame(frame, direction)
+
+    async def _switch_to(self, llm: LLMService) -> None:
+        if llm is not self.active_llm:
+            await self.strategy.handle_frame(
+                ManuallySwitchServiceFrame(service=llm), FrameDirection.DOWNSTREAM
+            )
+
+    async def _start_request(self, frame: LLMContextFrame) -> None:
+        order = self.attempt_order()
+        self.last_reply_llm = None
+        budget = self._timeout_secs * len(order) if self._timeout_secs else None
+        self._request = _Request(
+            frame_ids={frame.id},
+            order=order,
+            deadline=self._clock() + budget if budget else None,
+        )
+        await self._switch_to(order[0])
+
+    def attempt_started(self, llm: LLMService, frame: LLMContextFrame) -> float | None:
+        """Note that a service started on a request. Returns how long it may stall."""
+        request = self._request
+        if not self._timeout_secs or request is None or frame.id not in request.frame_ids:
+            return self._timeout_secs
+        request.asked.append(llm)
+        if self._next_llm(request) is None and request.deadline is not None:
+            # The last chance before the apology gets the rest of the budget.
+            return max(self._timeout_secs, request.deadline - self._clock())
+        return self._timeout_secs
+
+    def _next_llm(self, request: _Request) -> LLMService | None:
+        return next(
+            (llm for llm in request.order if llm not in request.asked and llm.is_usable), None
+        )
+
+    async def attempt_failed(
+        self,
+        llm: LLMService,
+        frame: LLMContextFrame,
+        error: BaseException | None,
+        category: ErrorCategory | None,
+        *,
+        released: bool,
+    ) -> bool:
+        """A service's request failed. Returns whether another service took it over."""
+        self._rest(llm, error, category)
+        if released:
+            logger.warning(
+                f"{self}: {model_name(llm)} failed after the first sentence was spoken; "
+                f"ending the reply there: {_short(error)}"
+            )
+            return False
+        request = self._request
+        if request is None or frame.id not in request.frame_ids:
+            # A newer request has started since; this one needs no answer.
+            return True
+        following = self._next_llm(request)
+        if following is None:
+            logger.error(
+                f"{self}: {model_name(llm)} failed too ({_short(error)}); no LLM left to ask"
+            )
+            return False
+        logger.warning(
+            f"{self}: {model_name(llm)} failed before anything was spoken ({_short(error)}); "
+            f"asking {model_name(following)}"
+        )
+        retry = replace(frame)
+        request.frame_ids.add(retry.id)
+        await self._switch_to(following)
+        await following.queue_frame(retry)
+        return True
+
+    async def attempt_succeeded(self, llm: LLMService, frame: LLMContextFrame) -> None:
+        """A service answered a request."""
+        i = self._index(llm)
+        if self._failures[i] or self._resting_until[i]:
+            logger.info(f"{self}: {model_name(llm)} answered again")
+        self._failures[i] = 0
+        self._resting_until[i] = 0.0
+        request = self._request
+        if request is not None and frame.id in request.frame_ids:
+            self.last_reply_llm = llm
+            if llm is not self.llms[0]:
+                # Pipecat labels each metric with the service that made it.
+                logger.info(f"{self}: this reply came from {model_name(llm)}")
+
+    def _rest(
+        self, llm: LLMService, error: BaseException | None, category: ErrorCategory | None
+    ) -> None:
+        """Ask the other services first for a while, after this one failed."""
+        i = self._index(llm)
+        self._failures[i] += 1
+        if len(self.llms) < 2:
             return
-        if _is_quota_error(error):
+        if _is_quota_error(error, category):
             secs = self._quota_cooldown_secs
         else:
-            doublings = self._main_model_failures - 1
+            doublings = self._failures[i] - 1
             secs = min(self._cooldown_secs * 2**doublings, self._max_cooldown_secs)
         if secs <= 0:
             return
-        self._main_model_resting_until = max(self._main_model_resting_until, self._clock() + secs)
+        self._resting_until[i] = max(self._resting_until[i], self._clock() + secs)
         logger.warning(
-            f"{self}: asking {self._fallback_model} first for the next {secs:.0f}s "
-            f"({main} failed {self._main_model_failures}x in a row)"
+            f"{self}: asking the other LLMs first for the next {secs:.0f}s "
+            f"({model_name(llm)} failed {self._failures[i]}x in a row)"
         )
-
-    def _main_model_answered(self, main: str) -> None:
-        if self._main_model_failures or self._main_model_resting_until:
-            logger.info(f"{self}: {main} answered again; asking it first")
-        self._main_model_failures = 0
-        self._main_model_resting_until = 0.0
-
-    async def _stream_response(self, context: LLMContext) -> AsyncIterator[GenerateContentResponse]:
-        models = self.attempt_models()
-        main = str(self._settings.model)
-        self.last_reply_model = None
-        last_error: BaseException | None = None
-        timeout = self._attempt_timeout_secs
-        deadline = self._clock() + 2 * timeout if timeout else None
-        for attempt, model in enumerate(models, start=1):
-            # The parent reads the model from settings when it builds the request
-            # and when it labels metrics, so point it at this attempt's model.
-            self._settings.model = model
-            if deadline and attempt == len(models):
-                # The last chance before the apology gets the rest of the budget.
-                self._stream_idle_timeout_secs = max(timeout, deadline - self._clock())
-            held: list[GenerateContentResponse] = []
-            held_text = ""
-            released = False
-            try:
-                async for chunk in super()._stream_response(context):
-                    held.append(chunk)
-                    held_text += _spoken_text(chunk)
-                    if match_endofsentence(held_text):
-                        # A complete sentence: safe to let TTS speak it.
-                        for held_chunk in held:
-                            yield held_chunk
-                        held.clear()
-                        held_text = ""
-                        released = True
-                # The stream ended normally: release whatever is left.
-                for held_chunk in held:
-                    yield held_chunk
-                self.last_reply_model = model
-                if model == main:
-                    self._main_model_answered(main)
-                else:
-                    # Pipecat labels the TTFB metric with the main model.
-                    logger.info(f"{self}: this reply came from {model}")
-                return
-            except Exception as e:
-                if not is_retryable(e):
-                    raise
-                last_error = e
-                if model == main:
-                    self._rest_main_model(main, e)
-                if released:
-                    self.last_reply_model = model
-                    logger.warning(
-                        f"{self}: {model} failed after the first sentence was spoken; "
-                        f"ending the reply there: {_short(e)}"
-                    )
-                    await self.push_error(
-                        error_msg=f"LLM failed mid-reply, reply cut short: {_short(e)}",
-                        exception=e,
-                    )
-                    return
-                if attempt < len(models):
-                    logger.warning(
-                        f"{self}: {model} failed before anything was spoken ({_short(e)}); "
-                        f"retrying with {models[attempt]}"
-                    )
-                else:
-                    logger.error(f"{self}: {model} failed too ({_short(e)}); saying the apology")
-            finally:
-                # Put the main model back unless a settings update changed it meanwhile.
-                if self._settings.model == model:
-                    self._settings.model = main
-                self._stream_idle_timeout_secs = timeout
-
-        # Every attempt failed before the caller heard anything.
-        await self.push_error(
-            error_msg=(
-                "LLM failed on every attempt, said the fallback apology: "
-                f"{_short(last_error) if last_error else 'no error recorded'}"
-            ),
-            exception=last_error,
-        )
-        if self.before_apology is None or await self.before_apology():
-            yield _text_chunk(self._apology)

@@ -91,18 +91,25 @@ class Settings:
     deepgram_stt_model: str = "nova-3-general"
     groq_stt_model: str = "whisper-large-v3-turbo"
 
+    # The LLM provider asked when the main one fails (a timeout, a server
+    # error, a 429), on the same call. None: no other provider. It uses that
+    # provider's own key and model settings, or llm_fallback_model if set.
+    llm_fallback_provider: LLMProvider | None = None
+    llm_fallback_model: str | None = None
+
     # LLMs. The OpenAI and Anthropic defaults are Pipecat's own.
     gemini_llm_model: str = "gemini-3.6-flash"
-    # Tried once when the main Gemini model fails (a 503 "high demand", a
-    # timeout). A different model has its own capacity, so it is a better bet
-    # than asking the same one again. Empty disables the second attempt.
+    # Tried when the main Gemini model fails (a 503 "high demand", a timeout),
+    # before any fallback provider. A different model has its own capacity, so
+    # it is a better bet than asking the same one again. Only when Gemini is
+    # LLM_PROVIDER. Empty disables it.
     gemini_fallback_llm_model: str | None = "gemini-3.5-flash-lite"
-    # Seconds to wait for the LLM's first chunk (and between chunks) before
-    # giving up on that attempt. Gemini only.
+    # Seconds to wait for the LLM's first words (and between them) before
+    # giving up on that attempt and asking the next LLM. Every provider.
     llm_timeout_secs: float = 5.0
-    # After the main Gemini model times out or returns a server error, how long
-    # to ask the fallback first. Doubles while the main model keeps failing, up
-    # to five minutes. 0 always asks the main model first. Gemini only.
+    # After an LLM times out or returns a server error, how long to ask the
+    # next one first. Doubles while it keeps failing, up to five minutes. 0
+    # always asks the main LLM first. A 429 always rests it five minutes.
     llm_cooldown_secs: float = 60.0
     groq_llm_model: str = "openai/gpt-oss-120b"
     # How long a Groq reasoning model thinks before it answers: "low",
@@ -110,6 +117,8 @@ class Settings:
     # nothing, so Groq's own default for the model applies. Unset, GPT-OSS
     # models get "low" (see GPT_OSS_REASONING_EFFORT) and others None.
     groq_reasoning_effort: str | None = None
+    # The same, for a Groq fallback whose model differs from groq_llm_model.
+    groq_fallback_reasoning_effort: str | None = None
     openai_llm_model: str = "gpt-4.1"
     anthropic_llm_model: str = "claude-sonnet-4-6"
     # Any server with an OpenAI-style chat completions API. Both are required
@@ -149,9 +158,8 @@ class Settings:
         }
         return models.get(self.stt_provider, "")
 
-    @property
-    def llm_model(self) -> str:
-        """The model name for whichever LLM provider is active."""
+    def provider_llm_model(self, provider: str) -> str:
+        """The model a provider's own setting names, such as GROQ_LLM_MODEL for groq."""
         models = {
             "gemini": self.gemini_llm_model,
             "groq": self.groq_llm_model,
@@ -159,7 +167,33 @@ class Settings:
             "anthropic": self.anthropic_llm_model,
             "openai-compatible": self.openai_compatible_model or "",
         }
-        return models.get(self.llm_provider, "")
+        return models.get(provider, "")
+
+    @property
+    def llm_model(self) -> str:
+        """The model name for whichever LLM provider is active."""
+        return self.provider_llm_model(self.llm_provider)
+
+    @property
+    def fallback_llm_model(self) -> str | None:
+        """The fallback provider's model, or None without a fallback provider."""
+        if self.llm_fallback_provider is None:
+            return None
+        return self.llm_fallback_model or self.provider_llm_model(self.llm_fallback_provider)
+
+    @property
+    def llm_chain(self) -> tuple[tuple[LLMProvider, str], ...]:
+        """The LLMs to ask, in order, as (provider, model): the main one first.
+
+        The main provider's model; for Gemini, its fallback model; then the
+        fallback provider's model. A model already in the chain isn't repeated.
+        """
+        chain: list[tuple[LLMProvider, str]] = [(self.llm_provider, self.llm_model)]
+        if self.llm_provider == "gemini" and self.gemini_fallback_llm_model:
+            chain.append(("gemini", self.gemini_fallback_llm_model))
+        if self.llm_fallback_provider is not None:
+            chain.append((self.llm_fallback_provider, self.fallback_llm_model or ""))
+        return tuple(dict.fromkeys(chain))
 
     @property
     def tts_voice(self) -> str:
@@ -176,9 +210,14 @@ class Settings:
     def __repr__(self) -> str:
         # Keep keys out of logs and tracebacks. The openai-compatible base URL
         # is left out too: a URL can carry credentials.
+        fallback = (
+            f", llm_fallback={self.llm_fallback_provider}/{self.fallback_llm_model}"
+            if self.llm_fallback_provider
+            else ""
+        )
         return (
             f"Settings(stt={self.stt_provider}/{self.stt_model}, "
-            f"llm={self.llm_provider}/{self.llm_model}, "
+            f"llm={self.llm_provider}/{self.llm_model}{fallback}, "
             f"tts={self.tts_provider}/{self.tts_voice}, business_file={self.business_file.name})"
         )
 
@@ -248,6 +287,26 @@ def _check_api_keys(selected: Mapping[str, str], get: Callable[[str], str | None
     )
 
 
+def _check_openai_compatible(var: str, base_url: str | None, model: str | None) -> None:
+    """Raise if the openai-compatible provider, selected by ``var``, lacks its server or model."""
+    if not base_url:
+        raise ConfigError(
+            f"{var}=openai-compatible needs OPENAI_COMPATIBLE_BASE_URL, the server's "
+            "OpenAI-style API address, for example http://localhost:11434/v1 (Ollama) or "
+            "https://openrouter.ai/api/v1 (OpenRouter)."
+        )
+    if not base_url.startswith(("http://", "https://")):
+        raise ConfigError(
+            "OPENAI_COMPATIBLE_BASE_URL must start with http:// or https://, "
+            "for example http://localhost:11434/v1."
+        )
+    if not model:
+        raise ConfigError(
+            f"{var}=openai-compatible needs OPENAI_COMPATIBLE_MODEL, the model name "
+            "as that server knows it."
+        )
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Build ``Settings`` from an environment mapping (``os.environ`` by default).
 
@@ -277,10 +336,23 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             f"TTS_PROVIDER={tts_provider}. The others are {others}."
         )
 
-    _check_api_keys(
-        {"STT_PROVIDER": stt_provider, "LLM_PROVIDER": llm_provider, "TTS_PROVIDER": tts_provider},
-        get,
-    )
+    fallback_provider = get("LLM_FALLBACK_PROVIDER")
+    if fallback_provider is not None:
+        fallback_provider = _choice(
+            fallback_provider, "", SUPPORTED_LLM_PROVIDERS, "LLM_FALLBACK_PROVIDER"
+        )
+    fallback_model = get("LLM_FALLBACK_MODEL")
+    if fallback_model and not fallback_provider:
+        raise ConfigError(
+            "LLM_FALLBACK_MODEL is set, but LLM_FALLBACK_PROVIDER isn't. Set "
+            "LLM_FALLBACK_PROVIDER to the provider that serves that model."
+        )
+
+    selected = {"STT_PROVIDER": stt_provider, "LLM_PROVIDER": llm_provider}
+    if fallback_provider:
+        selected["LLM_FALLBACK_PROVIDER"] = fallback_provider
+    selected["TTS_PROVIDER"] = tts_provider
+    _check_api_keys(selected, get)
 
     voice_source = VOICE_ID_SOURCES.get(tts_provider)  # type: ignore[arg-type]
     if voice_source and not get(voice_var):
@@ -289,30 +361,22 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     base_url = get("OPENAI_COMPATIBLE_BASE_URL")
     compatible_model = get("OPENAI_COMPATIBLE_MODEL")
     if llm_provider == "openai-compatible":
-        if not base_url:
-            raise ConfigError(
-                "LLM_PROVIDER=openai-compatible needs OPENAI_COMPATIBLE_BASE_URL, the server's "
-                "OpenAI-style API address, for example http://localhost:11434/v1 (Ollama) or "
-                "https://openrouter.ai/api/v1 (OpenRouter)."
-            )
-        if not base_url.startswith(("http://", "https://")):
-            raise ConfigError(
-                "OPENAI_COMPATIBLE_BASE_URL must start with http:// or https://, "
-                "for example http://localhost:11434/v1."
-            )
-        if not compatible_model:
-            raise ConfigError(
-                "LLM_PROVIDER=openai-compatible needs OPENAI_COMPATIBLE_MODEL, the model name "
-                "as that server knows it."
-            )
+        _check_openai_compatible("LLM_PROVIDER", base_url, compatible_model)
+    if fallback_provider == "openai-compatible":
+        _check_openai_compatible(
+            "LLM_FALLBACK_PROVIDER", base_url, fallback_model or compatible_model
+        )
 
     defaults = Settings()
+    groq_model = get("GROQ_LLM_MODEL") or defaults.groq_llm_model
     fallback = env.get("GEMINI_FALLBACK_LLM_MODEL")
     cooldown = _number(get("LLM_COOLDOWN_SECS"), "LLM_COOLDOWN_SECS", allow_zero=True)
-    return Settings(
+    settings = Settings(
         stt_provider=stt_provider,  # type: ignore[arg-type]
         llm_provider=llm_provider,  # type: ignore[arg-type]
         tts_provider=tts_provider,  # type: ignore[arg-type]
+        llm_fallback_provider=fallback_provider,  # type: ignore[arg-type]
+        llm_fallback_model=fallback_model,
         google_api_key=get("GOOGLE_API_KEY"),
         groq_api_key=get("GROQ_API_KEY"),
         deepgram_api_key=get("DEEPGRAM_API_KEY"),
@@ -332,9 +396,12 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         llm_timeout_secs=_number(get("LLM_TIMEOUT_SECS"), "LLM_TIMEOUT_SECS")
         or defaults.llm_timeout_secs,
         llm_cooldown_secs=cooldown if cooldown is not None else defaults.llm_cooldown_secs,
-        groq_llm_model=get("GROQ_LLM_MODEL") or defaults.groq_llm_model,
-        groq_reasoning_effort=_groq_reasoning_effort(
-            env, get("GROQ_LLM_MODEL") or defaults.groq_llm_model
+        groq_llm_model=groq_model,
+        groq_reasoning_effort=_groq_reasoning_effort(env, groq_model),
+        groq_fallback_reasoning_effort=(
+            _groq_reasoning_effort(env, fallback_model)
+            if fallback_provider == "groq" and fallback_model
+            else None
         ),
         openai_llm_model=get("OPENAI_LLM_MODEL") or defaults.openai_llm_model,
         anthropic_llm_model=get("ANTHROPIC_LLM_MODEL") or defaults.anthropic_llm_model,
@@ -352,3 +419,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         business_file=Path(get("BUSINESS_FILE") or defaults.business_file),
         booking_db=Path(get("BOOKING_DB") or defaults.booking_db),
     )
+    if fallback_provider == llm_provider and settings.fallback_llm_model == settings.llm_model:
+        raise ConfigError(
+            f"LLM_FALLBACK_PROVIDER={fallback_provider} is the same as LLM_PROVIDER, with the "
+            f"same model ({settings.llm_model}), so it can't stand in when that model fails. "
+            "Set LLM_FALLBACK_MODEL to another of that provider's models, or choose another "
+            "provider."
+        )
+    return settings
