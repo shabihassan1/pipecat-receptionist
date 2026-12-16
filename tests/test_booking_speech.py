@@ -12,6 +12,7 @@ from receptionist.booking.speech import (
     say_day,
     say_phone,
     say_window,
+    speak_phone_numbers,
     spell_code,
     spell_word,
     spoken_digits,
@@ -130,3 +131,39 @@ def test_names_are_spelled_letter_by_letter():
     assert spell_word("Lee-Ann") == "L, E, E, dash, A, N, N"
     assert surname("Dana Whitfield") == "Whitfield"
     assert surname("Dana") == "Dana"
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ("Our number is (555) 010-4477.", "Our number is 5 5 5, 0 1 0, 4 4 7 7."),
+        ("Call 555-010-4477 today", "Call 5 5 5, 0 1 0, 4 4 7 7 today"),
+        ("555.010.4477", "5 5 5, 0 1 0, 4 4 7 7"),
+        ("It's 555 010 4477, any time.", "It's 5 5 5, 0 1 0, 4 4 7 7, any time."),
+        ("Dial +1 555 010 4477.", "Dial 1, 5 5 5, 0 1 0, 4 4 7 7."),
+        ("Call 555-0142 now", "Call 5 5 5, 0 1 4 2 now"),
+        (
+            "Two numbers: 555-0142 or (555) 010-4499.",
+            "Two numbers: 5 5 5, 0 1 4 2 or 5 5 5, 0 1 0, 4 4 9 9.",
+        ),
+    ],
+)
+async def test_phone_numbers_in_speech_are_read_digit_by_digit(text, spoken):
+    assert await speak_phone_numbers(text, "*") == spoken
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "On 2026-12-16 at 10:30",
+        "It costs $120, or $1,500 for a new heater.",
+        "A follow-up visit between 8 and 10.",
+        "Pi is 3.1415926535",
+        "A range of 100-2000 dollars",
+        "Reference 123-4567-89",
+        "Your code is 5550104477",
+        "Already said: 5 5 5, 0 1 0, 4 4 7 7.",
+    ],
+)
+async def test_other_numbers_in_speech_are_left_alone(text):
+    assert await speak_phone_numbers(text, "*") == text

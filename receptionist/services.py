@@ -26,6 +26,7 @@ from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 
+from receptionist.booking.speech import speak_phone_numbers
 from receptionist.config import LLMProvider, Settings, STTProvider, TTSProvider
 from receptionist.resilience import FallbackLLM
 
@@ -185,12 +186,18 @@ _TTS_BUILDERS: dict[TTSProvider, Callable[[Settings], TTSService]] = {
 
 
 def build_tts(settings: Settings) -> TTSService:
-    """Build the text-to-speech service for ``settings.tts_provider``."""
+    """Build the text-to-speech service for ``settings.tts_provider``.
+
+    Every provider reads phone numbers in the LLM's text digit by digit
+    (``speak_phone_numbers``), the way the bot's own read-backs are written.
+    """
     try:
         builder = _TTS_BUILDERS[settings.tts_provider]
     except KeyError:
         raise ValueError(f"Unknown TTS provider: {settings.tts_provider!r}") from None
-    return builder(settings)
+    tts = builder(settings)
+    tts.add_text_transformer(speak_phone_numbers)
+    return tts
 
 
 # --- LLM --------------------------------------------------------------------

@@ -614,6 +614,11 @@ Things to know:
   same model. Without a fallback, a failed request gets the fixed apology, and a
   second failed turn in a row goes to a person (see
   [When the LLM fails](#when-the-llm-fails)).
+- **Every voice reads phone numbers digit by digit.** A number in the LLM's reply,
+  such as the business's "(555) 010-4477", is spoken as "5 5 5, 0 1 0, 4 4 7 7"
+  instead of "five hundred fifty-five ... dash ..." (Piper's reading). Only the
+  voice gets the rewrite; the conversation keeps the number as written
+  (`speak_phone_numbers` in `receptionist/booking/speech.py`).
 - **Groq's free tier is for trying the bot, not for regular calls.** A booking call
   is about 10 LLM requests and uses about 20,000 to 30,000 tokens, so the free
   tier's daily limit on `openai/gpt-oss-120b` (200,000 tokens) covers roughly 7 or 8

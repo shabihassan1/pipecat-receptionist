@@ -10,6 +10,7 @@ from pipecat.services.google.tts import GeminiTTSService
 from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.piper.tts import PiperTTSService
 
+from receptionist.booking.speech import speak_phone_numbers
 from receptionist.config import Settings
 from receptionist.resilience import FallbackLLM, model_name
 from receptionist.services import STT_FINAL_TRANSCRIPT_WAIT_SECS, build_llm, build_stt, build_tts
@@ -138,3 +139,21 @@ def test_cartesia_without_voice_fails(settings):
 
 def _record_init(self, *, settings, **_):
     self.init_settings = settings
+    self._text_transforms = []
+
+
+@pytest.mark.parametrize(
+    ("provider", "extra"),
+    [
+        ("piper", {}),
+        ("gemini", {}),
+        ("cartesia", {"cartesia_api_key": "c", "cartesia_voice": "v-1"}),
+        ("elevenlabs", {"elevenlabs_api_key": "e", "elevenlabs_voice": "v-1"}),
+        ("openai", {"openai_api_key": "o"}),
+    ],
+)
+def test_every_voice_reads_phone_numbers_digit_by_digit(settings, monkeypatch, provider, extra):
+    monkeypatch.setattr(PiperTTSService, "__init__", _record_init)
+    tts = build_tts(dataclasses.replace(settings, tts_provider=provider, **extra))
+
+    assert ("*", speak_phone_numbers) in tts._text_transforms

@@ -84,6 +84,43 @@ def say_phone(digits: str) -> str:
     return ", ".join(" ".join(group) for group in groups)
 
 
+# A phone number written the usual ways in the LLM's text: "(555) 010-4477",
+# "555-010-4477", "555.010.4477", "555 010 4477", "+1 555 010 4477", or a local
+# "555-0142". Not part of a longer number, a decimal, an amount or a hyphenated
+# run of digits, so dates ("2026-12-16"), prices and times are left alone. US
+# area codes and exchanges don't start with 0 or 1, which keeps a range like
+# "100-2000" out; one like "250-1000" would still be read as a number.
+_PHONE_IN_TEXT = re.compile(
+    r"(?<![\w.$€£-])"
+    r"(?:"
+    r"(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]\d{4}"
+    r"|[2-9]\d{2}-\d{4}"
+    r")"
+    r"(?![\w$€£]|[.\-]\d)"
+)
+
+
+def _say_phone_in_text(match: re.Match[str]) -> str:
+    digits = re.sub(r"\D", "", match.group(0))
+    if len(digits) == 7:
+        return f"{' '.join(digits[:3])}, {' '.join(digits[3:])}"
+    if len(digits) == 11:  # a country code 1, kept so no digit is dropped
+        return f"1, {say_phone(digits[1:])}"
+    return say_phone(digits)
+
+
+async def speak_phone_numbers(text: str, text_type: object = None) -> str:
+    """A TTS text transform: phone numbers read digit by digit, with a pause per group.
+
+    Voices read "(555) 010-4477" as "five hundred fifty-five, zero ten, dash,
+    four thousand ..." (Piper does). This rewrites it as "5 5 5, 0 1 0, 4 4 7 7",
+    the same way the bot's own read-backs are written (``say_phone``). It runs
+    on the TTS service only, so the conversation keeps the number as written.
+    Digits stay in order and only separators change, which keeps word timing intact.
+    """
+    return _PHONE_IN_TEXT.sub(_say_phone_in_text, text)
+
+
 def spell_code(code: str) -> str:
     """ "K7PA" as "K as in kilo, 7, P as in papa, A as in alpha"."""
     return ", ".join(f"{ch} as in {_NATO[ch]}" if ch in _NATO else ch for ch in code)

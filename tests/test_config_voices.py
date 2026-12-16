@@ -83,3 +83,4 @@ def test_providers_without_a_default_voice_have_none():
 
 def _record_init(self, *, settings, **_):
     self.init_settings = settings
+    self._text_transforms = []
