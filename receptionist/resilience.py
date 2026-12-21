@@ -4,14 +4,16 @@
 LLM goes in the pipeline. The first is the main one; the others are asked, in
 order, when the one before them fails. For example Gemini's main model, then
 a lighter Gemini model, then Groq. It is Pipecat's ``LLMSwitcher`` with a
-policy of its own, because Pipecat 1.18 has no failover that suits a call:
+policy of its own, because Pipecat 1.19 has no failover that suits a call:
 
 - ``ServiceSwitcherStrategyFailover`` only switches when an error leaves the
   service unusable for good (bad credentials, a malformed request). A 503
   "high demand", a 429 or a timeout counts as transient, so it stays on the
   failing service.
-- Nothing replays the request that failed. Even after a switch, the turn that
-  failed gets no answer, and the caller hears silence.
+- ``LLMSwitcher(retry_on_failover=True)``, new in 1.19, does send the failed
+  request to the next service, but only after such a switch, and it waits for
+  the failed service to finish with no time limit. A stalled stream leaves the
+  caller in silence until they speak again.
 - The services report the failure only after streaming whatever text came
   before it. On the first live call the caller heard "I am" and then nothing.
 
@@ -41,8 +43,8 @@ So, for every request (one ``LLMContextFrame``):
    last complete sentence: the caller has heard something whole, and starting
    the answer again elsewhere would be worse than stopping.
 
-Remove this once Pipecat fails over on transient LLM errors and replays the
-request itself.
+Remove this once Pipecat fails over on transient LLM errors and stalled
+streams, and not only on errors that make a service unusable.
 """
 
 from __future__ import annotations

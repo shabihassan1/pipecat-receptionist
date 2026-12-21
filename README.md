@@ -118,9 +118,9 @@ Some decisions worth calling out:
   sends a failed request to the next LLM in the chain (Gemini's lighter model, then
   `LLM_FALLBACK_PROVIDER` if set), and only if every LLM fails says "Sorry, I'm
   having trouble on my end. Could you say that once more?". It is built on
-  Pipecat's `LLMSwitcher`, whose own failover strategy only switches after errors
-  that are permanent and never resends the request that failed; Pipecat is
-  unchanged. See [When the LLM fails](#when-the-llm-fails).
+  Pipecat's `LLMSwitcher`, whose own failover only switches after errors that are
+  permanent. Since 1.19 it can resend the failed request (`retry_on_failover`), but
+  it doesn't time out a stalled LLM. See [When the LLM fails](#when-the-llm-fails).
 - **A failing LLM is set aside, then tried again.** On the free tier,
   `gemini-3.6-flash` sometimes stalls on almost every request for minutes at a
   time, and each stall costs the caller the full 5 s timeout before the next LLM
@@ -310,7 +310,7 @@ offer and the hold, a reschedule and a cancellation (each after the code check),
 and an emergency in the middle of a booking. Each test then checks the calendar
 itself.
 
-**Flows and the fallback LLM.** Flows ships inside `pipecat-ai` 1.18 as
+**Flows and the fallback LLM.** Flows ships inside `pipecat-ai` as
 `pipecat.flows` (the standalone `pipecat-ai-flows` package stops at `pipecat-ai`
 1.4). It works with every LLM provider here, and takes the fallback chain as its
 LLM: each step's tools and system instruction reach every LLM in it. The fallback

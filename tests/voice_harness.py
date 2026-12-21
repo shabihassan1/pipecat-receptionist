@@ -91,7 +91,9 @@ class RealTimeOutput(BaseOutputTransport):
         await super().start(frame)
         await self.set_transport_ready(frame)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        if not isinstance(frame, OutputAudioRawFrame):
+            return False
         await asyncio.sleep(len(frame.audio) / (2 * frame.sample_rate))
         return True
 

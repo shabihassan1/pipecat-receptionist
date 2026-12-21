@@ -1,7 +1,7 @@
 """What Riley does when the caller goes quiet: ask, ask again, then hang up.
 
 Pipecat's user aggregator already times the silence. Its ``UserIdleController``
-(``pipecat/turns/user_idle_controller.py`` in 1.18) starts a timer when the bot
+(``pipecat/turns/user_idle_controller.py`` in 1.19) starts a timer when the bot
 stops speaking and fires ``on_user_turn_idle`` once ``user_idle_timeout``
 seconds pass with nobody speaking. It does not run while the bot speaks, while
 the caller speaks, or while a tool call is in progress, and it starts again

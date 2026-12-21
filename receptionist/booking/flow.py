@@ -34,7 +34,6 @@ booking is never left half-written.
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from typing import Any
@@ -106,22 +105,6 @@ Handler = Callable[[FlowArgs, FlowManager], Awaitable[tuple[Result, NodeConfig |
 
 def _task(text: str) -> list[dict[str, str]]:
     return [{"role": "developer", "content": text}]
-
-
-# A Flows placeholder: "{{ key }}" or "{{ key.sub }}", as Flows matches it.
-_PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z_][A-Za-z0-9_.]*\s*\}\}")
-
-
-def literal(text: str) -> str:
-    """Text for a node's prompt or fixed speech, with any placeholders made literal.
-
-    Flows renders {{ }} placeholders in node text (the role message, the task
-    and tts_say text) from its state, on every node entry, so escape
-    caller-supplied text. Our own node text uses no placeholders, so every
-    one found came from data: a name, an address, a reason. A backslash in
-    front makes Flows keep it as written.
-    """
-    return _PLACEHOLDER.sub(lambda m: "\\" + m.group(0), text)
 
 
 def _nullable_optionals(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -265,12 +248,13 @@ class BookingFlow:
         address or a code: the bot waits out longer pauses there before it
         takes the caller's turn as finished (see ``receptionist/turns.py``).
         """
-        # Every node's text goes through literal(), so no caller-supplied text
-        # can become a placeholder, whichever path it took to get here.
+        # Don't set render_placeholders: this text holds what callers said, and
+        # Flows would then fill any {{ key }} in it from flow_manager.state.
+        # Left off (the default since Pipecat 1.19), it is sent as written.
         node = NodeConfig(
             name=name,
-            role_message=literal(build_system_prompt(self.business, self._now())),
-            task_messages=_task(literal(task)),
+            role_message=build_system_prompt(self.business, self._now()),
+            task_messages=_task(task),
             functions=functions,
             respond_immediately=respond_immediately,
             metadata={DETAIL_STEP: details},
@@ -278,7 +262,7 @@ class BookingFlow:
         if say:
             # Spoken as fixed text on entering the node, before (or instead
             # of) anything the LLM says. It still goes into the context.
-            node["pre_actions"] = [{"type": "tts_say", "text": literal(say)}]
+            node["pre_actions"] = [{"type": "tts_say", "text": say}]
         return node
 
     def _spoken_node(

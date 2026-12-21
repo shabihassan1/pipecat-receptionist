@@ -1,6 +1,6 @@
 """Waiting out the pauses in a phone number, an address or a code.
 
-How Pipecat decides the caller has finished a turn (1.18 defaults): VAD
+How Pipecat decides the caller has finished a turn (1.19 defaults): VAD
 (Silero) reports the end of speech after 0.2 s of silence, the Smart Turn
 model then judges from the audio whether the sentence sounds finished, and
 the turn ends once it says "complete" and the final transcript is in.
@@ -50,7 +50,7 @@ DETAIL_STEP = "collects_details"
 class WordsUserTurnStartStrategy(TranscriptionUserTurnStartStrategy):
     """Starts a turn on a final transcript with words in it, when VAD missed the speech.
 
-    WORKAROUND for Pipecat 1.18. Pipecat's default start strategies are VAD,
+    WORKAROUND, still needed in Pipecat 1.19. Pipecat's default start strategies are VAD,
     plus ``TranscriptionUserTurnStartStrategy`` as a fallback for speech VAD
     missed. That fallback starts a turn on any transcript frame, interim or
     final, even one with no text, and the start interrupts whatever the bot
