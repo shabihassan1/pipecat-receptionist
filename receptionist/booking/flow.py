@@ -103,6 +103,13 @@ Result = dict[str, Any]
 Handler = Callable[[FlowArgs, FlowManager], Awaitable[tuple[Result, NodeConfig | None]]]
 
 
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, list):  # content parts
+        return " ".join(str(part.get("text", "")) for part in content)
+    return str(content)
+
+
 def _task(text: str) -> list[dict[str, str]]:
     return [{"role": "developer", "content": text}]
 
@@ -839,11 +846,18 @@ class BookingFlow:
         said = []
         for message in fm.get_current_context():
             if isinstance(message, dict) and message.get("role") == "user":
-                content = message.get("content")
-                if isinstance(content, list):  # content parts
-                    content = " ".join(str(p.get("text", "")) for p in content)
-                said.append(str(content))
+                said.append(_message_text(message))
         return " ".join(said)
+
+    def _just_said(self, fm: FlowManager) -> str:
+        """What the caller said last, since anyone else spoke or a tool ran."""
+        lines: list[str] = []
+        for message in reversed(fm.get_current_context()):
+            if isinstance(message, dict) and message.get("role") == "user":
+                lines.append(_message_text(message))
+            elif lines:
+                break
+        return " ".join(reversed(lines))
 
     def _phone(self, raw: str, fm: FlowManager) -> tuple[str | None, str | None]:
         """A phone number the model passed, checked against what the caller said.
@@ -865,9 +879,14 @@ class BookingFlow:
         catches a model that fills in a number the caller never gave: in a
         live test, a model given only a name filled in the business's own
         phone number and address from its prompt.
+
+        When the caller's last words hold exactly one whole number, that is
+        the number, whatever the model passed. A model can slip while copying
+        digits: live, "5 5 5 0 1 4 two two three three" came through as
+        "55501422333", and the caller was asked for a number they had given.
         """
         digits = spoken_digits(raw)
-        phone = normalize_phone(raw)
+        phone = normalize_phone(self._just_said(fm)) or normalize_phone(raw)
         parts = [phone] if phone else []
         if phone is None and 0 < len(digits) < 10:
             kept = self._state.get("phone_so_far", "")

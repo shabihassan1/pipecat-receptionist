@@ -159,6 +159,27 @@ async def test_a_phone_number_the_caller_never_said_is_refused(flow):
     assert "phone" not in fm.state.get("booking", {})
 
 
+@pytest.mark.parametrize("passed", ["55501422333", "555014223", "555 014 2234"])
+async def test_the_number_the_caller_just_said_beats_what_the_model_passed(flow, passed):
+    # Seen live: a model added a digit, and the caller was asked for a number
+    # they had already given in full.
+    fm = FakeFlowManager()
+    fm.hears("Dana Miller, 12 Alder Way.")
+    said = {"role": "user", "content": "5 5 5 0 1 4 two two three three"}
+    context = [
+        *fm.get_current_context(),
+        {"role": "assistant", "content": "What is the best phone number to reach you?"},
+        said,
+        {"role": "assistant", "tool_calls": [{"function": {"name": "record_contact_details"}}]},
+    ]
+    fm.get_current_context = lambda: context
+
+    _, node = await flow.record_contact_details({**CONTACT, "phone": passed}, fm)
+
+    assert node_name(node) == "offer_slots"
+    assert fm.state["booking"]["phone"] == "5550142233"
+
+
 async def test_a_number_said_over_several_turns_counts_as_said(flow):
     fm = FakeFlowManager()
     fm.hears("It's five five five,", "zero one four,", "two two three three.", "12 Alder Way")

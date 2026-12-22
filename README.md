@@ -473,8 +473,10 @@ the first or between them), can't connect, gets a 408, a 429 or a server error,
 or leaves the service unusable (Pipecat's verdict on a rejected key). The next
 LLM gets the same request, with the same conversation, step and tools, and the
 caller hears only its answer, with no apology. The LLMs share a time budget of
-one timeout each, so one that fails fast leaves the next more time. A failure
-after the first sentence was spoken ends the reply there instead.
+one timeout each, so one that fails fast leaves the next more time. If a 429 asked
+for a short wait, and that wait is over once the others have failed, that LLM is
+asked once more. A failure after the first sentence was spoken ends the reply
+there instead.
 
 Moving between providers mid-call is safe both ways. Gemini keeps "thought
 signatures" in the conversation for its own use. When another provider answers,

@@ -74,6 +74,8 @@ async def _play(script):
             await asyncio.sleep(item.secs)
         elif isinstance(item, BaseException):
             raise item
+        elif callable(item):
+            item()
         else:
             yield _text_chunk(item)
 
@@ -647,3 +649,65 @@ async def test_a_daily_limit_rests_the_llm_for_the_full_time(monkeypatch):
     await ask_once(llm)
 
     assert resting_for(llm, MAIN) == QUOTA_COOLDOWN_SECS
+
+
+def after(llm: FallbackLLM, secs: float):
+    """A script step: time passes while the model works."""
+
+    def step():
+        llm._clock.now += secs
+
+    return step
+
+
+async def test_a_rate_limited_llm_is_asked_again_once_its_wait_is_over(monkeypatch):
+    """The live call on 2026-12-22: Groq was free again, and the call was handed over."""
+    llm = make_llm(MAIN, FALLBACK, "third-model")
+    api = ScriptedAPI(
+        [gemini_429(PER_MINUTE, "2s")],
+        [after(llm, 5), TimeoutError()],
+        [after(llm, 1), server_error()],
+        ["Hello."],
+    ).install(monkeypatch)
+
+    reply = await ask_once(llm)
+
+    assert api.models == [MAIN, FALLBACK, "third-model", MAIN]
+    assert reply.text == "Hello."
+    assert (reply.starts, reply.ends) == (1, 1)
+    assert reply.errors == []
+
+
+async def test_it_is_not_asked_again_while_it_still_has_to_wait(monkeypatch):
+    api = ScriptedAPI([gemini_429(PER_MINUTE, "15s")], [server_error()]).install(monkeypatch)
+
+    reply = await ask_once(make_llm())
+
+    assert api.models == [MAIN, FALLBACK]
+    assert len(reply.errors) == 1
+
+
+async def test_a_rate_limited_llm_gets_one_second_chance_not_more(monkeypatch):
+    llm = make_llm()
+    api = ScriptedAPI(
+        [gemini_429(PER_MINUTE, "1s")],
+        [after(llm, 3), server_error()],
+        [gemini_429(PER_MINUTE, "1s")],
+    ).install(monkeypatch)
+
+    reply = await ask_once(llm)
+
+    assert api.models == [MAIN, FALLBACK, MAIN]
+    assert len(reply.errors) == 1
+
+
+async def test_a_second_chance_needs_time_left_in_the_budget(monkeypatch):
+    llm = make_llm()  # two LLMs: ten seconds
+    api = ScriptedAPI([gemini_429(PER_MINUTE, "1s")], [after(llm, 11), server_error()]).install(
+        monkeypatch
+    )
+
+    reply = await ask_once(llm)
+
+    assert api.models == [MAIN, FALLBACK]
+    assert len(reply.errors) == 1

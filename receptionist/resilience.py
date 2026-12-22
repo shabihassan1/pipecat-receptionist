@@ -28,9 +28,11 @@ So, for every request (one ``LLMContextFrame``):
    408, 429 or server error, or an error that leaves the service unusable),
    the same request goes to the next service, with the same context and
    tools. The caller hears only the answer that worked, with no apology.
-   Every service is asked at most once per request. The attempts share a time
-   budget of one timeout per service: the last one gets whatever is left, so
-   a service that fails fast leaves the next more time.
+   Every service is asked once per request, with one exception: a service
+   whose 429 asked for a short wait is asked again if that wait is over by the
+   time the others have failed. The attempts share a time budget of one
+   timeout per service: the last one gets whatever is left, so a service that
+   fails fast leaves the next more time.
 3. A service that failed is put aside for a while (a cooldown), so the next
    requests ask the others first instead of paying for another failure. A 429
    (quota or rate limit) rests it for as long as the 429 says, or five minutes
@@ -439,6 +441,8 @@ class _Request:
     # The services to ask, in order.
     order: list[LLMService]
     asked: list[LLMService] = field(default_factory=list)
+    # Those whose 429 said when to come back. Each gets one second chance.
+    come_back: list[LLMService] = field(default_factory=list)
     deadline: float | None = None
 
 
@@ -461,8 +465,8 @@ class FallbackLLM(LLMSwitcher):
         """Initialize the fallback chain.
 
         Args:
-            llms: The services to ask, the main one first. Each is asked at
-                most once per request.
+            llms: The services to ask, the main one first. Each is asked once
+                per request, or twice if its 429 asked for a short wait.
             timeout_secs: How long a service may go without producing
                 anything before its attempt fails. ``None`` waits for ever.
             cooldown_secs: After a timeout or server error from a service, how
@@ -543,6 +547,9 @@ class FallbackLLM(LLMSwitcher):
             return self._timeout_secs
         request.asked.append(llm)
         if self._next_llm(request) is None and request.deadline is not None:
+            if self._second_chance(request, within=self._timeout_secs):
+                # A rate-limited service will be free by then: leave it time.
+                return self._timeout_secs
             # The last chance before the apology gets the rest of the budget.
             return max(self._timeout_secs, request.deadline - self._clock())
         return self._timeout_secs
@@ -550,6 +557,24 @@ class FallbackLLM(LLMSwitcher):
     def _next_llm(self, request: _Request) -> LLMService | None:
         return next(
             (llm for llm in request.order if llm not in request.asked and llm.is_usable), None
+        )
+
+    def _second_chance(self, request: _Request, *, within: float = 0.0) -> LLMService | None:
+        """A service whose 429 asked for a wait that is over, or will be ``within`` seconds.
+
+        Live, Groq asked for 2.4 s, both Gemini models then took 6 s to fail,
+        and the call was handed over while Groq was free again.
+        """
+        at = self._clock() + within
+        if request.deadline is not None and at >= request.deadline:
+            return None
+        return next(
+            (
+                llm
+                for llm in request.come_back
+                if llm.is_usable and self._resting_until[self._index(llm)] <= at
+            ),
+            None,
         )
 
     async def attempt_failed(
@@ -574,6 +599,10 @@ class FallbackLLM(LLMSwitcher):
             # A newer request has started since; this one needs no answer.
             return True
         following = self._next_llm(request)
+        if following is None and (following := self._second_chance(request)):
+            request.come_back.remove(following)
+        elif request.asked.count(llm) == 1 and retry_after(error) is not None:
+            request.come_back.append(llm)
         if following is None:
             logger.error(
                 f"{self}: {model_name(llm)} failed too ({_short(error)}); no LLM left to ask"
