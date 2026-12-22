@@ -37,6 +37,7 @@ from receptionist.resilience import (
     FallbackLLM,
     is_retryable,
     model_name,
+    retry_after,
 )
 
 MAIN, FALLBACK = "main-model", "fallback-model"
@@ -580,3 +581,69 @@ def test_the_apology_takes_the_blame_and_stays_short():
     assert "on my end" in FALLBACK_APOLOGY
     assert "catch" not in FALLBACK_APOLOGY
     assert len(FALLBACK_APOLOGY.split()) <= 15
+
+
+# --- How long a 429 rests an LLM -------------------------------------------------------
+
+
+def gemini_429(quota_id: str, delay: str) -> ClientError:
+    # The shape in the live call on 2026-12-22: the error's JSON inside a string.
+    body = '{"error": {"code": 429, "details": [{"quotaId": "%s"}, {"retryDelay": "%s"}]}}'
+    return ClientError(429, {"message": body % (quota_id, delay), "status": "Too Many Requests"})
+
+
+PER_MINUTE = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+PER_DAY = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+GROQ = "Rate limit reached for model `openai/gpt-oss-120b`: Limit 8000, Used 4845. "
+
+
+@pytest.mark.parametrize(
+    ("error", "secs"),
+    [
+        (Exception(GROQ + "Please try again in 13.9275s. Need more tokens?"), 13.9275),
+        (Exception(GROQ + "Please try again in 7m12.5s. Need more tokens?"), 432.5),
+        (Exception(GROQ + "Please try again in 1h2m3s."), 3723),
+        (Exception(GROQ + "Please try again in 850ms."), 0.85),
+        (gemini_429(PER_MINUTE, "15s"), 15),
+        (Exception('429 {"message": "Quota exceeded. Please retry in 25.02s.", "det'), 25.02),
+        (Exception("429 requests per day limit exceeded. Please retry in 25.02s."), None),
+        (gemini_429(PER_DAY, "15s"), None),
+        (quota_error(), None),
+        (None, None),
+    ],
+)
+def test_a_429_says_how_long_to_wait(error, secs):
+    assert retry_after(error) == (secs if secs is None else pytest.approx(secs))
+
+
+def test_the_retry_after_header_is_used_when_the_message_has_no_time():
+    error = Exception("Too many requests")
+    error.response = type("Response", (), {"headers": {"retry-after": "20"}})()
+
+    assert retry_after(error) == 20
+
+
+async def test_a_per_minute_limit_rests_the_llm_only_as_long_as_it_asks(monkeypatch):
+    """The live call on 2026-12-22: a 15 s limit put the LLM aside for 5 minutes."""
+    api = ScriptedAPI([gemini_429(PER_MINUTE, "15s")], ["First."], ["Second."], ["Third."]).install(
+        monkeypatch
+    )
+    llm = make_llm()
+    steps = iter([10, 7])
+
+    def wait():
+        llm._clock.now += next(steps, 0)
+
+    replies = await ask_turns(llm, 3, between=wait)
+
+    assert api.models == [MAIN, FALLBACK, FALLBACK, MAIN]
+    assert replies[2].text == "Third."
+
+
+async def test_a_daily_limit_rests_the_llm_for_the_full_time(monkeypatch):
+    ScriptedAPI([gemini_429(PER_DAY, "15s")], ["First."]).install(monkeypatch)
+    llm = make_llm()
+
+    await ask_once(llm)
+
+    assert resting_for(llm, MAIN) == QUOTA_COOLDOWN_SECS

@@ -100,16 +100,17 @@ class Settings:
     # LLMs. The OpenAI and Anthropic defaults are Pipecat's own.
     gemini_llm_model: str = "gemini-3.6-flash"
     # Tried when the main Gemini model fails (a 503 "high demand", a timeout),
-    # before any fallback provider. A different model has its own capacity, so
-    # it is a better bet than asking the same one again. Only when Gemini is
-    # LLM_PROVIDER. Empty disables it.
+    # whether Gemini is the main provider or the fallback. A different model has
+    # its own capacity and its own free-tier quota, so it is a better bet than
+    # asking the same one again. Empty disables it.
     gemini_fallback_llm_model: str | None = "gemini-3.5-flash-lite"
     # Seconds to wait for the LLM's first words (and between them) before
     # giving up on that attempt and asking the next LLM. Every provider.
     llm_timeout_secs: float = 5.0
     # After an LLM times out or returns a server error, how long to ask the
     # next one first. Doubles while it keeps failing, up to five minutes. 0
-    # always asks the main LLM first. A 429 always rests it five minutes.
+    # always asks the main LLM first. A 429 rests it as long as it says, or five
+    # minutes.
     llm_cooldown_secs: float = 60.0
     groq_llm_model: str = "openai/gpt-oss-120b"
     # How long a Groq reasoning model thinks before it answers: "low",
@@ -185,14 +186,17 @@ class Settings:
     def llm_chain(self) -> tuple[tuple[LLMProvider, str], ...]:
         """The LLMs to ask, in order, as (provider, model): the main one first.
 
-        The main provider's model; for Gemini, its fallback model; then the
-        fallback provider's model. A model already in the chain isn't repeated.
+        The main provider's model, then the fallback provider's. Wherever
+        Gemini is, its lighter model comes right after: each Gemini model has
+        a quota of its own. A model already in the chain isn't repeated.
         """
         chain: list[tuple[LLMProvider, str]] = [(self.llm_provider, self.llm_model)]
         if self.llm_provider == "gemini" and self.gemini_fallback_llm_model:
             chain.append(("gemini", self.gemini_fallback_llm_model))
         if self.llm_fallback_provider is not None:
             chain.append((self.llm_fallback_provider, self.fallback_llm_model or ""))
+            if self.llm_fallback_provider == "gemini" and self.gemini_fallback_llm_model:
+                chain.append(("gemini", self.gemini_fallback_llm_model))
         return tuple(dict.fromkeys(chain))
 
     @property

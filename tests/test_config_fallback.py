@@ -114,9 +114,26 @@ def test_gemini_as_fallback_isnt_repeated():
     )
 
 
-def test_the_gemini_fallback_model_is_for_gemini_as_the_main_provider_only():
+def test_geminis_lighter_model_follows_it_as_the_fallback_provider_too():
     settings = load_settings(
         _env(LLM_PROVIDER="groq", LLM_FALLBACK_PROVIDER="gemini", GROQ_API_KEY="q")
+    )
+
+    assert settings.llm_chain == (
+        ("groq", "openai/gpt-oss-120b"),
+        ("gemini", "gemini-3.6-flash"),
+        ("gemini", "gemini-3.5-flash-lite"),
+    )
+
+
+def test_an_empty_gemini_fallback_model_skips_it_as_the_fallback_provider_too():
+    settings = load_settings(
+        _env(
+            LLM_PROVIDER="groq",
+            LLM_FALLBACK_PROVIDER="gemini",
+            GROQ_API_KEY="q",
+            GEMINI_FALLBACK_LLM_MODEL="",
+        )
     )
 
     assert settings.llm_chain == (("groq", "openai/gpt-oss-120b"), ("gemini", "gemini-3.6-flash"))

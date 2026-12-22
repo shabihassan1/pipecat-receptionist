@@ -33,10 +33,11 @@ So, for every request (one ``LLMContextFrame``):
    a service that fails fast leaves the next more time.
 3. A service that failed is put aside for a while (a cooldown), so the next
    requests ask the others first instead of paying for another failure. A 429
-   (quota or rate limit) rests it for five minutes, since quotas don't refill
-   in seconds. A timeout or server error rests it for one minute, doubling
-   while it keeps failing, up to five minutes. When the cooldown ends it is
-   asked first again, and one good answer from it clears its record.
+   (quota or rate limit) rests it for as long as the 429 says, or five minutes
+   if it doesn't say or a daily quota ran out. A timeout or server error rests
+   it for one minute, doubling while it keeps failing, up to five minutes. When
+   the cooldown ends it is asked first again, and one good answer from it
+   clears its record.
 4. If every service fails, the error reaches the pipeline, and the call says
    a short fixed apology or hands over to a person (see ``call.py``).
 5. A failure after the first sentence was released ends the reply after the
@@ -50,6 +51,7 @@ streams, and not only on errors that make a service unusable.
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 import time
 from collections.abc import Sequence
@@ -92,7 +94,8 @@ FALLBACK_APOLOGY = "Sorry, I'm having trouble on my end. Could you say that once
 # How long a service may go without producing anything, before its first
 # words and between them, before the attempt counts as failed.
 TIMEOUT_SECS = 5.0
-# After a 429 from a service, how long to ask the others first.
+# After a 429 from a service, how long to ask the others first, when it doesn't
+# say how long to wait (``retry_after``). Also the longest rest after any 429.
 QUOTA_COOLDOWN_SECS = 300.0
 # After a timeout or server error from a service, how long to ask the others
 # first. Doubles with each further failure in a row, up to the maximum.
@@ -150,6 +153,40 @@ def is_retryable(error: BaseException | None, category: ErrorCategory | None = N
 
 def _is_quota_error(error: BaseException | None, category: ErrorCategory | None) -> bool:
     return (error is not None and _status(error) == 429) or category in _QUOTA_CATEGORIES
+
+
+# How a 429 says when to come back: Groq's "Please try again in 1m13.9s", and
+# Gemini's "Please retry in 25.02s" or "retryDelay": "15s". Gemini's can arrive
+# as JSON inside a string, cut off before the retryDelay.
+_TRY_AGAIN_IN = re.compile(r"(?:try again|retry) in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)(ms|s))?")
+_RETRY_DELAY = re.compile(r"retryDelay\W+([\d.]+)s")
+_DAILY_QUOTA = re.compile(r"per ?day", re.IGNORECASE)
+
+
+def retry_after(error: BaseException | None) -> float | None:
+    """How many seconds a 429 asks to wait, or None if it doesn't say.
+
+    A per-minute limit clears in seconds, so a provider that hit one is worth
+    asking again soon. None for Gemini's daily limits: it suggests a short
+    wait for those too, though they last until the next day.
+    """
+    if error is None:
+        return None
+    text = str(error)
+    if _DAILY_QUOTA.search(text):
+        return None
+    if match := _TRY_AGAIN_IN.search(text):
+        hours, minutes, amount, unit = match.groups()
+        secs = float(amount or 0) / (1000 if unit == "ms" else 1)
+        secs += int(hours or 0) * 3600 + int(minutes or 0) * 60
+        return secs or None
+    if match := _RETRY_DELAY.search(text):
+        return float(match.group(1))
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    try:
+        return float(headers.get("retry-after")) or None
+    except (TypeError, ValueError):
+        return None
 
 
 def _short(error: BaseException | None) -> str:
@@ -432,7 +469,7 @@ class FallbackLLM(LLMSwitcher):
                 long to ask the others first. Doubles with each further failure
                 in a row. 0 always asks in the configured order.
             quota_cooldown_secs: After a 429 from a service, how long to ask
-                the others first.
+                the others first, unless the 429 asks for a shorter wait.
             max_cooldown_secs: The most that ``cooldown_secs`` doubles up to.
         """
         if not llms:
@@ -575,7 +612,11 @@ class FallbackLLM(LLMSwitcher):
         if len(self.llms) < 2:
             return
         if _is_quota_error(error, category):
+            # A second more than asked, so the limit has cleared by then.
+            asked = retry_after(error)
             secs = self._quota_cooldown_secs
+            if asked is not None:
+                secs = min(asked + 1, secs)
         else:
             doublings = self._failures[i] - 1
             secs = min(self._cooldown_secs * 2**doublings, self._max_cooldown_secs)

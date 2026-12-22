@@ -126,7 +126,7 @@ Some decisions worth calling out:
   time, and each stall costs the caller the full 5 s timeout before the next LLM
   answers. So after an LLM fails, the next turns ask the others first: for 1
   minute after a timeout or server error, doubling while it keeps failing (up to 5
-  minutes), and for 5 minutes after a 429. Then it is asked first again, and one
+  minutes), and after a 429 for as long as it asks (up to 5 minutes). Then it is asked first again, and one
   good answer clears its record.
 - **Two-part answers stay one turn.** Gemini STT returns "My name is John." and
   "John Rogers" as two final transcripts, the second about 0.65 to 0.70 s after the
@@ -462,10 +462,11 @@ Every provider runs inside `FallbackLLM` (`receptionist/resilience.py`), which
 asks the LLMs of the chain in turn:
 
 1. The main LLM (`LLM_PROVIDER`).
-2. With Gemini as the main provider, its lighter model
-   (`GEMINI_FALLBACK_LLM_MODEL`), which has capacity of its own.
-3. The fallback provider (`LLM_FALLBACK_PROVIDER`), if set: for example Groq
+2. The fallback provider (`LLM_FALLBACK_PROVIDER`), if set: for example Groq
    when Gemini's quota runs out, or Gemini when Groq's does.
+
+Wherever Gemini is in the chain, its lighter model (`GEMINI_FALLBACK_LLM_MODEL`)
+comes right after it, with capacity and a free-tier quota of its own.
 
 A request fails over when it times out (no words for `LLM_TIMEOUT_SECS`, before
 the first or between them), can't connect, gets a 408, a 429 or a server error,
@@ -543,9 +544,9 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `GROQ_REASONING_EFFORT` | `low` for GPT-OSS models | How long a Groq reasoning model thinks before it answers: `low`, `medium` or `high` (`none` or `default` for Qwen). Set it empty to send none, so Groq's own default applies. |
 | `LLM_FALLBACK_PROVIDER` | (none) | Another LLM provider for the same call when the main one fails: same names as `LLM_PROVIDER`, and it uses that provider's own key and model settings. See [When the LLM fails](#when-the-llm-fails). |
 | `LLM_FALLBACK_MODEL` | (that provider's model) | The fallback's model, when not that provider's own model setting. Needed to fall back to another model of the main provider. |
-| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | With Gemini as `LLM_PROVIDER`: a lighter model asked before any fallback provider. Empty skips it. |
+| `GEMINI_FALLBACK_LLM_MODEL` | `gemini-3.5-flash-lite` | A lighter model asked right after Gemini's main one, whether Gemini is `LLM_PROVIDER` or the fallback. Empty skips it. |
 | `LLM_TIMEOUT_SECS` | `5` | Every provider. How long an LLM may go without a word before the next one is asked. |
-| `LLM_COOLDOWN_SECS` | `60` | After an LLM times out or fails, ask the others first for this long, doubling while it keeps failing. A 429 always rests it 5 minutes. `0` turns it off. |
+| `LLM_COOLDOWN_SECS` | `60` | After an LLM times out or fails, ask the others first for this long, doubling while it keeps failing. A 429 rests it for as long as the 429 asks, or 5 minutes if it doesn't say or a daily quota ran out. `0` turns it off. |
 | `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
