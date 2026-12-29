@@ -29,6 +29,7 @@ from pipecat.transcriptions.language import Language
 from receptionist.booking.speech import speak_phone_numbers
 from receptionist.config import LLMProvider, Settings, STTProvider, TTSProvider
 from receptionist.resilience import FallbackLLM
+from receptionist.voice import FallbackTTS
 
 # Gemini 3.8 TTS models and OpenAI's Realtime TTS take a style note separately
 # from the spoken text.
@@ -187,17 +188,23 @@ _TTS_BUILDERS: dict[TTSProvider, Callable[[Settings], TTSService]] = {
 }
 
 
-def build_tts(settings: Settings) -> TTSService:
-    """Build the text-to-speech service for ``settings.tts_provider``.
+def build_tts(settings: Settings) -> TTSService | FallbackTTS:
+    """Build the voice for ``settings.tts_provider``, with its backup if one is set.
 
     Every provider reads phone numbers in the LLM's text digit by digit
     (``speak_phone_numbers``), the way the bot's own read-backs are written.
     """
-    try:
-        builder = _TTS_BUILDERS[settings.tts_provider]
-    except KeyError:
-        raise ValueError(f"Unknown TTS provider: {settings.tts_provider!r}") from None
-    tts = builder(settings)
+
+    def build(provider: str) -> TTSService:
+        try:
+            builder = _TTS_BUILDERS[provider]  # type: ignore[index]
+        except KeyError:
+            raise ValueError(f"Unknown TTS provider: {provider!r}") from None
+        return builder(settings)
+
+    tts: TTSService | FallbackTTS = build(settings.tts_provider)
+    if settings.tts_fallback_provider:
+        tts = FallbackTTS(tts, build(settings.tts_fallback_provider))
     tts.add_text_transformer(speak_phone_numbers)
     return tts
 

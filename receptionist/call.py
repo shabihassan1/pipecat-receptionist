@@ -62,6 +62,7 @@ from receptionist.replies import OneQuestion
 from receptionist.resilience import FALLBACK_APOLOGY, FallbackLLM, llm_services
 from receptionist.silence import SilenceWatch
 from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy, default_start_strategies
+from receptionist.voice import FallbackTTS
 
 # What the LLM is told when a sound with no words (a cough, a door, a word the
 # speech-to-text couldn't make out) cut Riley off. Pipecat's own default asks
@@ -117,7 +118,7 @@ def build_call(
     call_id: str,
     *,
     llm: LLMService | FallbackLLM,
-    tts: TTSService,
+    tts: TTSService | FallbackTTS,
     transport_input: FrameProcessor,
     transport_output: FrameProcessor,
     stt: FrameProcessor | None = None,

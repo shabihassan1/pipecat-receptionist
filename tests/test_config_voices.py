@@ -93,6 +93,32 @@ def test_a_cartesia_pace_it_would_refuse_fails_at_startup(speed):
         load_settings({**KEYS, "CARTESIA_SPEED": speed})
 
 
+@pytest.mark.parametrize(
+    ("env", "backup"),
+    [
+        ({"TTS_PROVIDER": "gemini"}, "piper"),
+        ({"TTS_PROVIDER": "piper"}, None),
+        ({"TTS_PROVIDER": "gemini", "TTS_FALLBACK_PROVIDER": ""}, None),
+        ({"TTS_PROVIDER": "piper", "TTS_FALLBACK_PROVIDER": "Gemini"}, "gemini"),
+    ],
+)
+def test_the_backup_voice_is_the_local_one_unless_told_otherwise(env, backup):
+    assert load_settings({**KEYS, **env}).tts_fallback_provider == backup
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"TTS_PROVIDER": "gemini", "TTS_FALLBACK_PROVIDER": "gemini"}, "same as TTS_PROVIDER"),
+        ({"TTS_FALLBACK_PROVIDER": "siri"}, "TTS_FALLBACK_PROVIDER"),
+        ({"TTS_FALLBACK_PROVIDER": "cartesia"}, "CARTESIA_VOICE"),
+    ],
+)
+def test_a_backup_voice_that_cant_work_fails_at_startup(env, message):
+    with pytest.raises(ConfigError, match=message):
+        load_settings({**KEYS, **env})
+
+
 def _record_init(self, *, settings, **_):
     self.init_settings = settings
     self._text_transforms = []

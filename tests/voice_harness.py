@@ -164,14 +164,14 @@ def quick_silence(business: Business, ask_after_secs: float = 1.0) -> Business:
 class VoiceCall:
     """One call with timed speech. Use ``async with``."""
 
-    def __init__(self, business: Business, calendar: AsyncCalendar, llm) -> None:
+    def __init__(self, business: Business, calendar: AsyncCalendar, llm, tts=None) -> None:
         self.recorder = Recorder()
         self.call: Call = build_call(
             business,
             calendar,
             uuid.uuid4().hex,
             llm=llm,
-            tts=TimedSilentTTS(),
+            tts=tts or TimedSilentTTS(),
             transport_input=_Passthrough(),
             transport_output=RealTimeOutput(),
             after_llm=[_TapBeforeTTS(self.recorder)],

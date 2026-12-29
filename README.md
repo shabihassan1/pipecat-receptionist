@@ -464,6 +464,20 @@ in pieces, it read back "555-666-111" and asked for "one more digit".
   it has no value for, and Groq rejects the whole request when the schema says
   "string".
 
+### When the voice fails
+
+A text-to-speech service that is down or out of credits fails without a sound: the
+line is lost, and so is every line after it. `FallbackTTS` (`receptionist/voice.py`)
+keeps a second voice ready. If the main one reports an error, or gives no audio for
+6 seconds, the backup says every line the caller hasn't heard, in order, and keeps
+talking until the call ends, so the caller doesn't hear two people taking turns.
+
+The backup is the local Piper voice, which is free and can't run out. It takes about
+a second to load, before the call starts. `TTS_FALLBACK_PROVIDER` picks another.
+Pipecat's own failover doesn't cover this: it switches only when a service is
+written off for good, which running out of credits isn't, and it doesn't repeat what
+was lost.
+
 ### When the LLM fails
 
 Every provider runs inside `FallbackLLM` (`receptionist/resilience.py`), which
@@ -558,6 +572,7 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `LLM_TIMEOUT_SECS` | `5` | Every provider. How long an LLM may go without a word before the next one is asked. |
 | `LLM_COOLDOWN_SECS` | `60` | After an LLM times out or fails, ask the others first for this long, doubling while it keeps failing. A 429 rests it for as long as the 429 asks, or 5 minutes if it doesn't say or a daily quota ran out. `0` turns it off. |
 | `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
+| `TTS_FALLBACK_PROVIDER` | `piper`, unless Piper is the main voice | The voice that takes over, for the rest of the call, when the main one fails. Empty turns it off. See [When the voice fails](#when-the-voice-fails). |
 | `CARTESIA_EMOTION`, `CARTESIA_SPEED` | (the voice's own) | How the Cartesia voice speaks, for example `affectionate` at `0.95`. Speed goes from 0.6 to 1.5. |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |

@@ -129,6 +129,10 @@ class Settings:
     openai_compatible_base_url: str | None = None
     openai_compatible_model: str | None = None
 
+    # The voice that takes over when the main one fails, for the rest of the
+    # call. None: Riley goes silent if it does.
+    tts_fallback_provider: TTSProvider | None = None
+
     # Text-to-speech. The ElevenLabs and OpenAI defaults are Pipecat's own.
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     elevenlabs_tts_model: str = "eleven_flash_v2_5"
@@ -228,7 +232,9 @@ class Settings:
         return (
             f"Settings(stt={self.stt_provider}/{self.stt_model}, "
             f"llm={self.llm_provider}/{self.llm_model}{fallback}, "
-            f"tts={self.tts_provider}/{self.tts_voice}, business_file={self.business_file.name})"
+            f"tts={self.tts_provider}/{self.tts_voice}"
+            f"{f' (backup {self.tts_fallback_provider})' if self.tts_fallback_provider else ''}, "
+            f"business_file={self.business_file.name})"
         )
 
 
@@ -251,6 +257,25 @@ def _number(value: str | None, name: str, *, allow_zero: bool = False) -> float 
         limit = "zero or more" if allow_zero else "greater than zero"
         raise ConfigError(f"{name} must be {limit}, not {value!r}.")
     return number
+
+
+def _tts_fallback(env: Mapping[str, str], main: str) -> str | None:
+    """The backup voice: the local one unless told otherwise, so a call is never silent."""
+    name = "TTS_FALLBACK_PROVIDER"
+    value = env.get(name)
+    if value is None:
+        return None if main == "piper" else "piper"
+    if not value.strip():
+        return None
+    backup = _choice(value.strip(), "", SUPPORTED_TTS_PROVIDERS, name)
+    if backup == main:
+        raise ConfigError(
+            f"{name}={backup} is the same as TTS_PROVIDER. Pick another, or leave it empty."
+        )
+    voice_var = VOICE_VARS[backup]  # type: ignore[index]
+    if backup in ("cartesia", "elevenlabs") and not env.get(voice_var, "").strip():
+        raise ConfigError(f"{voice_var} is not set, but {name}={backup} needs it.")
+    return backup
 
 
 def _cartesia_speed(value: str | None) -> float | None:
@@ -369,6 +394,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if fallback_provider:
         selected["LLM_FALLBACK_PROVIDER"] = fallback_provider
     selected["TTS_PROVIDER"] = tts_provider
+    tts_fallback = _tts_fallback(env, tts_provider)
+    if tts_fallback:
+        selected["TTS_FALLBACK_PROVIDER"] = tts_fallback
     _check_api_keys(selected, get)
 
     voice_source = VOICE_ID_SOURCES.get(tts_provider)  # type: ignore[arg-type]
@@ -394,6 +422,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         tts_provider=tts_provider,  # type: ignore[arg-type]
         llm_fallback_provider=fallback_provider,  # type: ignore[arg-type]
         llm_fallback_model=fallback_model,
+        tts_fallback_provider=tts_fallback,  # type: ignore[arg-type]
         google_api_key=get("GOOGLE_API_KEY"),
         groq_api_key=get("GROQ_API_KEY"),
         deepgram_api_key=get("DEEPGRAM_API_KEY"),

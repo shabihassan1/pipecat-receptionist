@@ -99,7 +99,7 @@ if __name__ == "__main__":
         SQLiteCalendarStore(startup_settings.booking_db, startup_business.booking)
     except ConfigError as e:
         sys.exit(f"Configuration error: {e}")
-    if startup_settings.tts_provider == "piper":
+    if "piper" in (startup_settings.tts_provider, startup_settings.tts_fallback_provider):
         # Download the local voice model now, not during the first call.
         build_tts(startup_settings)
 
