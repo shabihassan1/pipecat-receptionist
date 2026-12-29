@@ -96,6 +96,14 @@ _ASK_FOR = {
     "address": "the address of the visit",
     "reason": "what the message is about",
 }
+# How a kind person at a front desk asks for each. Without an example, a model
+# asks like a form: "Could you provide your phone number, please?"
+_ASK_LIKE = {
+    "name": "Who am I speaking with?",
+    "phone": "What's the best number to reach you?",
+    "address": "And what's the address, including the town?",
+    "reason": "What would you like me to pass on?",
+}
 
 # _phone's answer when the caller hasn't finished saying the number.
 INCOMPLETE = "incomplete"
@@ -445,7 +453,10 @@ class BookingFlow:
             "Get the caller's full name, best phone number, and the address of the visit, "
             "asking for one at a time. Each time the caller gives one or more of them, call "
             "record_contact_details with what they gave; then ask only for its ask_next, in "
-            "one short question. "
+            "one short question, much like its for_example. "
+            "Talk like a kind person at a front desk, not like a form. If this is your first "
+            "question, start with a few caring words about their problem: \"Oh no, I'm sorry to "
+            "hear that. Let's get someone out to you. Who am I speaking with?\" "
             "If it reports a problem with a detail, ask for that detail again. Never read a "
             "phone number back until record_contact_details has accepted all of it.",
             [
@@ -509,7 +520,9 @@ class BookingFlow:
         return self._node(
             "offer_slots",
             f"{reason}{intro}Ask which day suits the caller, unless they already said. Call "
-            "check_availability, then offer the windows it returns in one short sentence. "
+            "check_availability, then offer the windows it returns in one short sentence, the "
+            'way a person would: "Good news, I have tomorrow between 8 and 10, or between 10 '
+            'and noon. Which works better?" '
             "When the caller picks one, call hold_slot with its slot_id.",
             self._availability_functions(),
         )
@@ -1041,6 +1054,9 @@ class BookingFlow:
         result: Result = {"status": "saved", "still_needed": missing}
         if missing:
             result["ask_next"] = _ASK_FOR[missing[0]]
+            first_name = saved.get("name", "").split(" ")[0]
+            thanks = f"Thanks, {first_name}." if first_name else "Thanks."
+            result["for_example"] = f"{thanks} {_ASK_LIKE[missing[0]]}"
         if self._state.get("phone_so_far"):
             result["phone"] = (
                 f"incomplete: {len(self._state['phone_so_far'])} digits so far. Don't read it "

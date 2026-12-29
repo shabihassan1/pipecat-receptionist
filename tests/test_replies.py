@@ -41,12 +41,23 @@ async def spoken(*replies: list[str]) -> list[str]:
             ["Can you give me your phone number, ", "please? Could you", " provide the address?"],
             "Can you give me your phone number, please?",
         ),
+        # A stumble, then the real answer: live, the caller heard only "Good good ?".
+        (
+            [
+                "Good good ?I\u00a0...",
+                "\u00a0...\u00a0... \n\nGood news, I have tomorrow ",
+                "at 8. OK?",
+            ],
+            "Good news, I have tomorrow at 8. OK?",
+        ),
+        (["That's $1.50 a foot. ", "Anything else? Bye."], "That's $1.50 a foot. Anything else?"),
+        (["Let me check... ", "Yes, we do"], "Let me check... Yes, we do"),
         (["A visit is $89. ", "Shall I book one?"], "A visit is $89. Shall I book one?"),
         (["We open at seven. ", "Saturdays at eight."], "We open at seven. Saturdays at eight."),
     ],
 )
 async def test_a_reply_ends_at_its_first_question(pieces, heard):
-    assert await spoken(pieces) == [heard]
+    assert [reply.strip() for reply in await spoken(pieces)] == [heard]
 
 
 async def test_the_next_reply_starts_afresh():

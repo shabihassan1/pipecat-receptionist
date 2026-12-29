@@ -256,6 +256,7 @@ async def test_details_are_saved_one_at_a_time(flow, fm):
         "status": "saved",
         "still_needed": ["phone", "address"],
         "ask_next": "their phone number",
+        "for_example": "Thanks, Dana. What's the best number to reach you?",
     }
     assert node is None  # the model didn't speak in this reply, so it answers the result
 

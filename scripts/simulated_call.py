@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -79,9 +80,9 @@ Voice = Callable[[str], tuple[np.ndarray, int]]  # text to audio and its sample 
 PAUSE = object()  # a pause inside a line, as people make in phone numbers
 PAUSE_SECS = 0.6
 
-NAME = ["Dana Miller."]
-PHONE = ["Five five five,", PAUSE, "zero one four,", PAUSE, "two two three three."]
-ADDRESS = ["Twelve Alder Way, in Brookfield."]
+NAMES = {"masculine": "Daniel Miller", "feminine": "Emily Miller"}
+PHONE = ["Sure, it's five five five,", PAUSE, "zero one four,", PAUSE, "two two three three."]
+ADDRESS = ["It's twelve Alder Way, in Brookfield."]
 
 
 @dataclass
@@ -95,7 +96,8 @@ class Line:
 class Caller:
     """What the caller says next, given what Riley just said."""
 
-    def __init__(self) -> None:
+    def __init__(self, name: str) -> None:
+        self.name = name
         self.last: list = []
         self.interrupted = False
         self.done = False
@@ -104,39 +106,43 @@ class Caller:
         """Something to say over Riley: once, while she offers times."""
         if not self.interrupted and "between" in heard.lower() and "read" not in heard.lower():
             self.interrupted = True
-            return ["Sorry, quick question. What's your phone number?"]
+            return ["Oh, sorry, before I forget. What's your number, in case I need to call back?"]
         return None
 
     def answer(self, heard: str) -> list | None:
-        text = heard.lower()
+        """The reply to what Riley said, or None when the call is over."""
+        text = heard.lower().replace("\u2019", "'")
 
         def said(*phrases: str) -> bool:
             # Whole words: "your phone" is not "our phone".
             return any(re.search(rf"\b{re.escape(p)}", text) for p in phrases)
 
-        if said("please hold", "goodbye", "bye", "have a great", "have a good"):
+        if said("please hold", "goodbye", "bye"):
             self.done = True
             return None
         if said("trouble on my end", "say that once more", "didn't catch", "still there"):
             return self.last or ["Yes, I'm here."]
         if said("how can i help"):
-            line = ["Hi, my kitchen sink is leaking. Can someone come tomorrow morning?"]
+            line = [
+                "Hi Riley. My kitchen sink's been leaking since last night. "
+                "Any chance someone could come out tomorrow morning?"
+            ]
         elif said("read that back", "is that all", "all correct", "is that right"):
             line = ["Yes, that's all correct."]
         elif said("confirmation code", "you're booked", "you're all set", "is booked"):
-            line = ["Great, thank you. That's everything, bye!"]
-        elif said("our number", "our phone", "you can reach us", "number is"):
-            line = ["Thanks. And the first time works for me, please."]
+            line = ["Perfect. No, that's everything. Thanks so much, Riley!"]
+        elif self.interrupted and said("0 1 0", "our number", "number is", "call us"):
+            line = ["Got it, thanks. And that first time works great for me."]
         elif said("anything else"):
-            line = ["No, that's everything, thanks. Bye!"]
-        elif said("your name", "full name"):
-            line = NAME
-        elif said("address"):
+            line = ["No, that's everything. Thanks so much, Riley!"]
+        elif said("name", "speaking with", "who am i"):
+            line = [f"It's {self.name}."]
+        elif said("address", "where should we", "send the technician"):
             line = ADDRESS
-        elif said("phone number", "your number", "number to reach", "digit"):
+        elif said("phone number", "your number", "number to reach", "best number", "digit"):
             line = PHONE
-        elif said("between", "which", "work for you", "prefer", "morning", "window"):
-            line = ["Tomorrow morning, please." if said("tomorrow") else "The first one, please."]
+        elif said("between", "which", "work for you", "works better", "prefer", "window"):
+            line = ["The first one works great for me."]
         else:
             line = ["Sorry, could you say that again?"]
         self.last = line
@@ -158,9 +164,18 @@ def piper_voice(name: str) -> Voice:
 
 
 def cartesia_voice(voice_id: str, api_key: str) -> Voice:
-    """A natural voice from Cartesia, for a recording worth sharing."""
+    """A natural voice from Cartesia, for a recording worth sharing.
+
+    The caller says the same lines on every call, so each is kept on disk and
+    costs credits once.
+    """
+    folder = Path(tempfile.gettempdir()) / "simulated-caller" / voice_id
+    folder.mkdir(parents=True, exist_ok=True)
 
     def say(text: str) -> tuple[np.ndarray, int]:
+        kept = folder / f"{hashlib.sha256(text.encode()).hexdigest()[:16]}.pcm"
+        if kept.exists():
+            return np.frombuffer(kept.read_bytes(), dtype=np.int16), OUT_RATE
         reply = httpx.post(
             "https://api.cartesia.ai/tts/bytes",
             headers={"Authorization": f"Bearer {api_key}", "Cartesia-Version": "2025-04-16"},
@@ -177,10 +192,22 @@ def cartesia_voice(voice_id: str, api_key: str) -> Voice:
             },
             timeout=30,
         )
-        reply.raise_for_status()
+        if reply.is_error:
+            raise RuntimeError(f"The caller's voice failed: {reply.status_code} {reply.text}")
+        kept.write_bytes(reply.content)
         return np.frombuffer(reply.content, dtype=np.int16), OUT_RATE
 
     return say
+
+
+def cartesia_gender(voice_id: str, api_key: str) -> str:
+    reply = httpx.get(
+        f"https://api.cartesia.ai/voices/{voice_id}",
+        headers={"Authorization": f"Bearer {api_key}", "Cartesia-Version": "2025-04-16"},
+        timeout=30,
+    )
+    reply.raise_for_status()
+    return reply.json().get("gender") or ""
 
 
 class CallerLine(BaseInputTransport):
@@ -327,7 +354,9 @@ def mix(track: list[tuple[float, np.ndarray]], secs: float) -> np.ndarray:
     return out
 
 
-async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
+async def run(
+    out: Path, voice_name: str, caller_name: str | None, max_secs: float, pace: float
+) -> int:
     settings = load_settings()
     business = load_business(settings.business_file)
     if pace:
@@ -339,8 +368,11 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
         if not (settings.cartesia_api_key and voice_id):
             sys.exit("--voice cartesia:<voice id> needs a voice id and CARTESIA_API_KEY.")
         voice = cartesia_voice(voice_id, settings.cartesia_api_key)
+        gender = cartesia_gender(voice_id, settings.cartesia_api_key)
     else:
-        voice = piper_voice(voice_name)
+        voice, gender = piper_voice(voice_name), "feminine"
+    # A man's voice shouldn't say it is Emily.
+    caller_name = caller_name or NAMES.get(gender, NAMES["feminine"])
 
     started = time.monotonic()
 
@@ -350,7 +382,7 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         store = SQLiteCalendarStore(Path(folder) / "bookings.db", business.booking)
         calendar = AsyncCalendar(store)
-        caller, line = Caller(), CallerLine(voice, clock)
+        caller, line = Caller(caller_name), CallerLine(voice, clock)
         riley, ears, transcripts = RileyLine(clock), Ears(clock), Transcripts()
         call = build_call(
             business,
@@ -383,24 +415,29 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
             entry.end = spoke_at = await line.say(words)
             entry.start = line.track[-1][0]
 
-        while clock() < max_secs and not ears.ended.is_set() and not running.done():
-            await asyncio.sleep(0.05)
-            if line.speaking or not ears.heard:
-                continue
-            for_secs = clock() - ears.changed_at
-            if ears.speaking and for_secs > 1.5:
-                if words := caller.interruption(ears.heard):
+        try:
+            while clock() < max_secs and not ears.ended.is_set() and not running.done():
+                await asyncio.sleep(0.05)
+                if line.speaking or not ears.heard:
+                    continue
+                for_secs = clock() - ears.changed_at
+                if ears.speaking and for_secs > 1.5:
+                    if words := caller.interruption(ears.heard):
+                        await speak(words)
+                elif (
+                    for_secs > THINK_SECS
+                    and clock() > spoke_at + pace
+                    and not ears.speaking
+                    and not caller.done
+                    and (words := caller.answer(ears.heard))
+                ):
+                    if pace:
+                        cuts.append((ears.changed_at + THINK_SECS, clock()))
                     await speak(words)
-            elif (
-                for_secs > THINK_SECS
-                and clock() > spoke_at + pace
-                and not ears.speaking
-                and not caller.done
-                and (words := caller.answer(ears.heard))
-            ):
-                if pace:
-                    cuts.append((ears.changed_at + THINK_SECS, clock()))
-                await speak(words)
+        except RuntimeError as e:
+            # Out of credits, say. Hang up instead of waiting on a dead call.
+            await runner.cancel()
+            sys.exit(str(e))
         # Let Riley finish, then hang up.
         try:
             await asyncio.wait_for(ears.ended.wait(), timeout=6)
@@ -466,6 +503,7 @@ def main() -> int:
         default="en_US-kristin-medium",
         help="the caller: a Piper voice, or cartesia:<voice id>",
     )
+    parser.add_argument("--name", help="the caller's name; by default one that suits the voice")
     parser.add_argument("--max-secs", type=float, default=180)
     parser.add_argument(
         "--pace",
@@ -479,7 +517,7 @@ def main() -> int:
     load_dotenv(override=True)
     logger.remove()
     logger.add(sys.stderr, level="DEBUG" if args.verbose else os.getenv("LOG_LEVEL", "WARNING"))
-    return asyncio.run(run(args.out, args.voice, args.max_secs, args.pace))
+    return asyncio.run(run(args.out, args.voice, args.name, args.max_secs, args.pace))
 
 
 if __name__ == "__main__":
