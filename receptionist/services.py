@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from pipecat.services.anthropic.llm import AnthropicLLMService
-from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.cartesia.tts import CartesiaTTSService, GenerationConfig
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
@@ -142,11 +142,13 @@ def _build_piper_tts(settings: Settings) -> TTSService:
 
 def _build_cartesia_tts(settings: Settings) -> TTSService:
     # Cartesia's streaming websocket API: hosted, low latency, needs a key.
+    style = GenerationConfig(emotion=settings.cartesia_emotion, speed=settings.cartesia_speed)
     return CartesiaTTSService(
         api_key=_needs(settings.cartesia_api_key, "cartesia", "CARTESIA_API_KEY"),
         settings=CartesiaTTSService.Settings(
             voice=_needs(settings.cartesia_voice, "cartesia", "CARTESIA_VOICE"),
             language=Language.EN,
+            generation_config=style if style.emotion or style.speed else None,
         ),
     )
 

@@ -42,6 +42,7 @@ from loguru import logger
 from pipecat.flows import NO_RESPONSE, FlowArgs, FlowManager, FlowsFunctionSchema, NodeConfig
 
 from receptionist.booking.speech import (
+    day_said,
     needs_spelling,
     normalize_phone,
     normalize_spoken_code,
@@ -849,6 +850,10 @@ class BookingFlow:
                 said.append(_message_text(message))
         return " ".join(said)
 
+    def caller_gave_number(self, digits: str, fm: FlowManager) -> bool:
+        """Whether the caller has said these digits, in this order."""
+        return digits in spoken_digits(self._caller_said(fm))
+
     def _just_said(self, fm: FlowManager) -> str:
         """What the caller said last, since anyone else spoke or a tool ran."""
         lines: list[str] = []
@@ -936,6 +941,22 @@ class BookingFlow:
         home = _letters_and_digits(business_parts[-1])
         return not named or home in named
 
+    def _with_town(self, address: str, fm: FlowManager) -> str:
+        """An address with its town, if the caller just named one and the model left it out."""
+
+        def named(text: str) -> list[str]:
+            text = _letters_and_digits(text)
+            return [
+                town
+                for town in self.business.service_area.towns
+                if _letters_and_digits(town) in text
+            ]
+
+        towns = named(self._just_said(fm))
+        if len(towns) != 1 or named(address):
+            return address
+        return f"{address.rstrip(' ,.')}, {towns[0]}"
+
     def _address_said(self, address: str, fm: FlowManager) -> bool:
         """Whether the caller said at least one word of an address (numbers aside).
 
@@ -978,6 +999,8 @@ class BookingFlow:
                     "the caller hasn't said that address. Never fill in a detail the caller "
                     "didn't give; ask for the address"
                 )
+        if "address" in details:
+            details["address"] = self._with_town(details["address"], fm)
         if raw_phone := _text(args, "phone"):
             phone, problem = self._phone(raw_phone, fm)
             if problem == INCOMPLETE:
@@ -1051,7 +1074,16 @@ class BookingFlow:
             part = "any"
 
         asked: date | None = None
-        if raw := _text(args, "date"):
+        first_check = not self._state.get("availability_checked")
+        self._state["availability_checked"] = True
+        if not _text(args, "date") and first_check and not self._is_rescheduling():
+            # The caller often names the day at the very start, and by now a
+            # model can have forgotten it. Seen in a simulated call: asked for
+            # tomorrow morning, it offered today.
+            asked = day_said(self._caller_said(fm), today)
+            if asked and asked > last:
+                asked = None
+        elif raw := _text(args, "date"):
             try:
                 asked = date.fromisoformat(raw)
             except ValueError:

@@ -63,6 +63,38 @@ async def ready_to_hold(flow, fm):
 # --- Contact details -----------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("said", "passed", "saved"),
+    [
+        ("12 Alder Way, in Brookfield", "12 Alder Way", "12 Alder Way, Brookfield"),
+        ("12 Alder Way, in Brookfield", "12 Alder Way, Brookfield", "12 Alder Way, Brookfield"),
+        ("12 Alder Way", "12 Alder Way", "12 Alder Way"),
+        # Two towns: which one it is in is for the model to say.
+        ("12 Alder Way, between Millbrook and Westhaven", "12 Alder Way", "12 Alder Way"),
+    ],
+)
+async def test_the_town_the_caller_named_stays_with_the_address(flow, said, passed, saved):
+    fm = FakeFlowManager()
+    fm.hears(said)
+
+    await flow.record_contact_details({"address": passed}, fm)
+
+    assert fm.state["booking"]["address"] == saved
+
+
+async def test_a_day_the_caller_named_is_used_when_the_model_forgets_it(flow, fm):
+    # Seen in a simulated call: asked for tomorrow morning, it offered today.
+    fm.hears("Can someone come tomorrow morning?")
+    await ready_to_hold(flow, fm)
+
+    first, _ = await flow.check_availability({"part_of_day": "morning"}, fm)
+    again, _ = await flow.check_availability({}, fm)
+
+    assert all("tomorrow" in o["say"] for o in first["options"])
+    # Asked again without a day, the model means the earliest.
+    assert "tomorrow" not in again["options"][0]["say"]
+
+
 async def test_an_address_the_caller_never_said_is_refused(flow, fm):
     result, node = await flow.record_contact_details({**CONTACT, "address": "9 Birch Road"}, fm)
 

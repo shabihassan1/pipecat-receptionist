@@ -54,6 +54,7 @@ from pipecat.turns.user_turn_strategies import (
 )
 
 from receptionist.booking.flow import BookingFlow
+from receptionist.booking.speech import own_numbers_right
 from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
 from receptionist.ending import CallEnd
@@ -182,6 +183,14 @@ def build_call(
         context_aggregator=aggregators,
         transport=transport,
         global_functions=flow.global_functions(),
+    )
+
+    tts.add_text_transformer(
+        own_numbers_right(
+            business.phone,
+            rules.transfer.number,
+            said_by_caller=lambda digits: flow.caller_gave_number(digits, flow_manager),
+        )
     )
 
     async def note_reply_words(service, frame):

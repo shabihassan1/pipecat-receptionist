@@ -1,6 +1,6 @@
 """A whole voice call with no microphone: a simulated caller phones the real bot.
 
-The caller is a local Piper voice. It listens for what Riley asks, answers it,
+The caller is a local Piper voice, or a Cartesia one. It listens for what Riley asks, answers it,
 pauses in the middle of a phone number, and talks over Riley once. Its audio
 goes through the bot's own pipeline in real time: the speech-to-text, LLM and
 voice from your .env, with the same turn-taking as a browser call. It costs
@@ -22,17 +22,21 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import uuid
 import wave
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+import httpx
 import numpy as np
 from dotenv import load_dotenv
 from loguru import logger
+from pipecat.audio.utils import create_file_resampler
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -71,6 +75,7 @@ OUT_RATE = 24000  # Riley's audio, and the recording
 FRAME_SECS = 0.02
 # How long the caller waits after Riley stops before answering.
 THINK_SECS = 0.7
+Voice = Callable[[str], tuple[np.ndarray, int]]  # text to audio and its sample rate
 PAUSE = object()  # a pause inside a line, as people make in phone numbers
 PAUSE_SECS = 0.6
 
@@ -106,7 +111,8 @@ class Caller:
         text = heard.lower()
 
         def said(*phrases: str) -> bool:
-            return any(p in text for p in phrases)
+            # Whole words: "your phone" is not "our phone".
+            return any(re.search(rf"\b{re.escape(p)}", text) for p in phrases)
 
         if said("please hold", "goodbye", "bye", "have a great", "have a good"):
             self.done = True
@@ -137,10 +143,50 @@ class Caller:
         return line
 
 
+def piper_voice(name: str) -> Voice:
+    """A local voice: free, but it sounds like a computer."""
+    PIPER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if not (PIPER_CACHE_DIR / f"{name}.onnx").exists():
+        download_voice(name, PIPER_CACHE_DIR)
+    voice = PiperVoice.load(PIPER_CACHE_DIR / f"{name}.onnx")
+
+    def say(text: str) -> tuple[np.ndarray, int]:
+        chunks = list(voice.synthesize(text))
+        return np.concatenate([c.audio_int16_array for c in chunks]), chunks[0].sample_rate
+
+    return say
+
+
+def cartesia_voice(voice_id: str, api_key: str) -> Voice:
+    """A natural voice from Cartesia, for a recording worth sharing."""
+
+    def say(text: str) -> tuple[np.ndarray, int]:
+        reply = httpx.post(
+            "https://api.cartesia.ai/tts/bytes",
+            headers={"Authorization": f"Bearer {api_key}", "Cartesia-Version": "2025-04-16"},
+            json={
+                "model_id": "sonic-3.6",
+                "transcript": text,
+                "voice": {"mode": "id", "id": voice_id},
+                "language": "en",
+                "output_format": {
+                    "container": "raw",
+                    "encoding": "pcm_s16le",
+                    "sample_rate": OUT_RATE,
+                },
+            },
+            timeout=30,
+        )
+        reply.raise_for_status()
+        return np.frombuffer(reply.content, dtype=np.int16), OUT_RATE
+
+    return say
+
+
 class CallerLine(BaseInputTransport):
     """The caller's end of the line: speech when there is some, silence otherwise."""
 
-    def __init__(self, voice: PiperVoice, clock) -> None:
+    def __init__(self, voice: Voice, clock) -> None:
         super().__init__(TransportParams(audio_in_enabled=True, audio_in_sample_rate=RATE))
         self._voice, self._clock = voice, clock
         self._speech = np.zeros(0, dtype=np.int16)
@@ -162,23 +208,19 @@ class CallerLine(BaseInputTransport):
     def speaking(self) -> bool:
         return len(self._speech) > 0
 
-    def _synthesize(self, text: str) -> np.ndarray:
-        chunks = list(self._voice.synthesize(text))
-        audio = np.concatenate([c.audio_int16_array for c in chunks])
-        return resample(audio, chunks[0].sample_rate, RATE)
-
     async def say(self, line: list) -> float:
         """Speak a line. Returns when it will end."""
-        parts = [
-            np.zeros(int(PAUSE_SECS * RATE), dtype=np.int16)
-            if part is PAUSE
-            else await asyncio.to_thread(self._synthesize, part)
-            for part in line
-        ]
+        parts = []
+        for part in line:
+            if part is PAUSE:
+                parts.append(np.zeros(int(PAUSE_SECS * OUT_RATE), dtype=np.int16))
+            else:
+                audio, rate = await asyncio.to_thread(self._voice, part)
+                parts.append(await resample(audio, rate, OUT_RATE))
         speech = np.concatenate(parts)
         self.track.append((self._clock(), speech))
-        self._speech = speech
-        return self._clock() + len(speech) / RATE
+        self._speech = await resample(speech, OUT_RATE, RATE)
+        return self._clock() + len(speech) / OUT_RATE
 
     async def _pump(self) -> None:
         size = int(RATE * FRAME_SECS)
@@ -210,7 +252,11 @@ class RileyLine(BaseOutputTransport):
         if not isinstance(frame, OutputAudioRawFrame):
             return False
         audio = np.frombuffer(frame.audio, dtype=np.int16)
-        at = max(self._clock(), self._until)
+        # Audio arrives in 40 ms pieces, each a few milliseconds late. Placed at
+        # its arrival time, every piece would leave a gap before it, which is
+        # heard as hiss, so speech that goes on is joined end to end.
+        now = self._clock()
+        at = self._until if now - self._until < 0.15 else now
         self.track.append((at, audio))
         self._until = at + len(audio) / frame.sample_rate
         await asyncio.sleep(max(0, self._until - self._clock()))
@@ -264,19 +310,18 @@ class Transcripts(BaseObserver):
             self.finals.append(data.frame.text)
 
 
-def resample(audio: np.ndarray, rate: int, to: int) -> np.ndarray:
+async def resample(audio: np.ndarray, rate: int, to: int) -> np.ndarray:
     if rate == to:
         return audio
-    n = int(len(audio) * to / rate)
-    points = np.linspace(0, len(audio) - 1, n)
-    return np.interp(points, np.arange(len(audio)), audio).astype(np.int16)
+    data = await create_file_resampler().resample(audio.tobytes(), rate, to)
+    return np.frombuffer(data, dtype=np.int16)
 
 
-def mix(track: list[tuple[float, np.ndarray]], rate: int, secs: float) -> np.ndarray:
+def mix(track: list[tuple[float, np.ndarray]], secs: float) -> np.ndarray:
+    """A track's pieces, each at its place, as one recording at OUT_RATE."""
     out = np.zeros(int(secs * OUT_RATE), dtype=np.int16)
     for at, audio in track:
-        audio = resample(audio, rate, OUT_RATE)
-        i = int(at * OUT_RATE)
+        i = round(at * OUT_RATE)
         audio = audio[: max(0, len(out) - i)]
         out[i : i + len(audio)] = audio
     return out
@@ -289,10 +334,13 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
         # Riley would ask "Are you still there?" while the caller waits.
         silence = replace(business.calls.silence, ask_after_secs=pace + 30)
         business = replace(business, calls=replace(business.calls, silence=silence))
-    PIPER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    if not (PIPER_CACHE_DIR / f"{voice_name}.onnx").exists():
-        download_voice(voice_name, PIPER_CACHE_DIR)
-    voice = PiperVoice.load(PIPER_CACHE_DIR / f"{voice_name}.onnx")
+    provider, _, voice_id = voice_name.partition(":")
+    if provider == "cartesia":
+        if not (settings.cartesia_api_key and voice_id):
+            sys.exit("--voice cartesia:<voice id> needs a voice id and CARTESIA_API_KEY.")
+        voice = cartesia_voice(voice_id, settings.cartesia_api_key)
+    else:
+        voice = piper_voice(voice_name)
 
     started = time.monotonic()
 
@@ -365,7 +413,7 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
         bookings = store.find("5550142233")
 
     secs = clock()
-    stereo = np.stack([mix(line.track, RATE, secs), mix(riley.track, OUT_RATE, secs)], axis=1)
+    stereo = np.stack([mix(line.track, secs), mix(riley.track, secs)], axis=1)
     keep = np.ones(len(stereo), dtype=bool)
     for start, end in cuts:
         keep[int(start * OUT_RATE) : int(end * OUT_RATE)] = False
@@ -413,7 +461,11 @@ async def run(out: Path, voice_name: str, max_secs: float, pace: float) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, default=Path("simulated-call"))
-    parser.add_argument("--voice", default="en_US-kristin-medium", help="the caller's Piper voice")
+    parser.add_argument(
+        "--voice",
+        default="en_US-kristin-medium",
+        help="the caller: a Piper voice, or cartesia:<voice id>",
+    )
     parser.add_argument("--max-secs", type=float, default=180)
     parser.add_argument(
         "--pace",

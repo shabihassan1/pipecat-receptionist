@@ -140,6 +140,10 @@ class Settings:
     # licenses" in the README.
     piper_voice: str = "en_US-kristin-medium"
     cartesia_voice: str | None = None
+    # How the Cartesia voice speaks: an emotion such as "affectionate" or
+    # "content", and a pace (1.0 is the voice's own; 0.6 to 1.5). None: neither.
+    cartesia_emotion: str | None = None
+    cartesia_speed: float | None = None
     elevenlabs_voice: str | None = None
     openai_tts_voice: str = "marin"
     gemini_tts_voice: str = "Kore"
@@ -247,6 +251,13 @@ def _number(value: str | None, name: str, *, allow_zero: bool = False) -> float 
         limit = "zero or more" if allow_zero else "greater than zero"
         raise ConfigError(f"{name} must be {limit}, not {value!r}.")
     return number
+
+
+def _cartesia_speed(value: str | None) -> float | None:
+    speed = _number(value, "CARTESIA_SPEED")
+    if speed is not None and not 0.6 <= speed <= 1.5:
+        raise ConfigError(f"CARTESIA_SPEED must be from 0.6 to 1.5, not {value!r}.")
+    return speed
 
 
 GROQ_REASONING_EFFORTS = ("none", "default", "low", "medium", "high")
@@ -418,6 +429,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         openai_tts_model=get("OPENAI_TTS_MODEL") or defaults.openai_tts_model,
         piper_voice=get("PIPER_VOICE") or defaults.piper_voice,
         cartesia_voice=get("CARTESIA_VOICE"),
+        cartesia_emotion=get("CARTESIA_EMOTION") or None,
+        cartesia_speed=_cartesia_speed(get("CARTESIA_SPEED")),
         elevenlabs_voice=get("ELEVENLABS_VOICE"),
         openai_tts_voice=get("OPENAI_TTS_VOICE") or defaults.openai_tts_voice,
         gemini_tts_voice=get("GEMINI_TTS_VOICE") or defaults.gemini_tts_voice,

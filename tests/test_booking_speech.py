@@ -6,9 +6,11 @@ import pytest
 from support import local
 
 from receptionist.booking.speech import (
+    day_said,
     needs_spelling,
     normalize_phone,
     normalize_spoken_code,
+    own_numbers_right,
     say_day,
     say_phone,
     say_window,
@@ -170,3 +172,47 @@ async def test_phone_numbers_in_speech_are_read_digit_by_digit(text, spoken):
 )
 async def test_other_numbers_in_speech_are_left_alone(text):
     assert await speak_phone_numbers(text, "*") == text
+
+
+@pytest.mark.parametrize(
+    ("text", "day"),
+    [
+        ("Can someone come tomorrow morning?", 9),
+        ("Today, if you can.", 8),
+        ("The day after tomorrow", 10),
+        ("Friday would be great", 11),
+        ("Tuesday", 15),  # today is a Tuesday: the next one
+        ("Tomorrow. Actually, make it Thursday.", 10),
+        ("I can't do tomorrow", None),
+        ("Not on Friday, please", None),
+        ("As soon as possible", None),
+    ],
+)
+def test_the_day_a_caller_named(text, day):
+    assert day_said(text, TODAY) == (day and date(2026, 12, day))
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        # Seen in a simulated call, with GPT-OSS's non-breaking hyphens.
+        (
+            "It's five\u2011five\u2011five, zero\u2011one\u2011four, "
+            "four\u2011four\u2011seven\u2011seven.",
+            "It's 5 5 5, 0 1 0, 4 4 7 7.",
+        ),
+        ("It's 5 5 5, 0 1 0, 4 4 7 7.", "It's 5 5 5, 0 1 0, 4 4 7 7."),
+        ("On call: 5 5 5, 0 1 0, 4 4 9 9.", "On call: 5 5 5, 0 1 0, 4 4 9 9."),
+        ("Yours is 5 5 5, 0 1 4, 2 2 3 3.", "Yours is 5 5 5, 0 1 4, 2 2 3 3."),
+        # The caller's own number, close to the business's.
+        ("Yours is 5 5 5, 0 1 0, 4 4 7 8.", "Yours is 5 5 5, 0 1 0, 4 4 7 8."),
+        ("Between 8 and 10, for $150 to $450.", "Between 8 and 10, for $150 to $450."),
+        ("One or two people, five at most.", "One or two people, five at most."),
+    ],
+)
+async def test_the_businesss_own_number_is_said_right(text, spoken):
+    right = own_numbers_right(
+        "(555) 010-4477", "(555) 010-4499", said_by_caller=lambda digits: digits == "5550104478"
+    )
+
+    assert await right(text, "*") == spoken

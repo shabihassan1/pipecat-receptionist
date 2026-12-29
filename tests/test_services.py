@@ -123,6 +123,18 @@ def test_cartesia_provider_builds_cartesia_tts(settings):
     assert tts._api_key == "test-cartesia"
 
 
+def test_the_cartesia_voice_can_be_given_a_mood_and_a_pace(settings):
+    plain = dataclasses.replace(
+        settings, tts_provider="cartesia", cartesia_api_key="c", cartesia_voice="v-1"
+    )
+    warm = dataclasses.replace(plain, cartesia_emotion="affectionate", cartesia_speed=0.95)
+
+    style = build_tts(warm)._settings.generation_config
+
+    assert (style.emotion, style.speed) == ("affectionate", 0.95)
+    assert build_tts(plain)._settings.generation_config is None
+
+
 def test_cartesia_without_key_fails(settings):
     no_key = dataclasses.replace(settings, tts_provider="cartesia", cartesia_voice="v-1")
 

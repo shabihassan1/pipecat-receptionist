@@ -558,6 +558,7 @@ A value set in `.env` takes precedence over the same variable in your shell.
 | `LLM_TIMEOUT_SECS` | `5` | Every provider. How long an LLM may go without a word before the next one is asked. |
 | `LLM_COOLDOWN_SECS` | `60` | After an LLM times out or fails, ask the others first for this long, doubling while it keeps failing. A 429 rests it for as long as the 429 asks, or 5 minutes if it doesn't say or a daily quota ran out. `0` turns it off. |
 | `PIPER_VOICE`, `CARTESIA_VOICE`, `ELEVENLABS_VOICE`, `OPENAI_TTS_VOICE`, `GEMINI_TTS_VOICE` | `en_US-kristin-medium` (Piper), `marin` (OpenAI), `Kore` (Gemini) | One voice per TTS provider, so switching `TTS_PROVIDER` never hands one provider another's voice. Required for Cartesia and ElevenLabs (a voice id). |
+| `CARTESIA_EMOTION`, `CARTESIA_SPEED` | (the voice's own) | How the Cartesia voice speaks, for example `affectionate` at `0.95`. Speed goes from 0.6 to 1.5. |
 | `PIPER_LENGTH_SCALE` | (the voice's own) | Piper pace: below 1.0 is faster. |
 | `BUSINESS_FILE` | `data/business.yaml` | Point it at your own business. |
 | `BOOKING_DB` | `data/bookings.db` | The booking calendar, a SQLite file. Created on first run, git-ignored. |

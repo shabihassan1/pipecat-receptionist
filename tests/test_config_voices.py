@@ -81,6 +81,18 @@ def test_providers_without_a_default_voice_have_none():
     assert Settings(tts_provider="elevenlabs").tts_voice == ""
 
 
+def test_the_cartesia_mood_and_pace_come_from_the_environment():
+    settings = load_settings({**KEYS, "CARTESIA_EMOTION": "affectionate", "CARTESIA_SPEED": "0.95"})
+
+    assert (settings.cartesia_emotion, settings.cartesia_speed) == ("affectionate", 0.95)
+
+
+@pytest.mark.parametrize("speed", ["0.5", "2", "fast"])
+def test_a_cartesia_pace_it_would_refuse_fails_at_startup(speed):
+    with pytest.raises(ConfigError, match="CARTESIA_SPEED"):
+        load_settings({**KEYS, "CARTESIA_SPEED": speed})
+
+
 def _record_init(self, *, settings, **_):
     self.init_settings = settings
     self._text_transforms = []

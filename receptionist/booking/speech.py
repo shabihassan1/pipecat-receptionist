@@ -8,6 +8,7 @@ every time; a model sometimes says the wrong weekday.
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 
 from receptionist.calendar import Slot
@@ -44,6 +45,28 @@ def say_day(day: date, today: date) -> str:
     if day == today + timedelta(days=1):
         return f"tomorrow, {day:%A} the {_ordinal(day.day)}"
     return f"{day:%A} the {_ordinal(day.day)}"
+
+
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DAY_SAID = re.compile(
+    r"\b(?P<ruled_out>(?:not|can't|cannot|except|isn't|won't)\s+(?:\w+\s+){0,2})?"
+    rf"(?P<day>day after tomorrow|today|tomorrow|{'|'.join(_WEEKDAYS)})\b"
+)
+
+
+def day_said(text: str, today: date) -> date | None:
+    """The last day a caller named, or None: "tomorrow", "Friday", "the day after tomorrow".
+
+    None too if that day was ruled out ("not tomorrow"). A weekday is the next
+    one after today.
+    """
+    found = list(_DAY_SAID.finditer(text.lower().replace("\u2019", "'")))
+    if not found or found[-1]["ruled_out"]:
+        return None
+    word = found[-1]["day"]
+    if word in _WEEKDAYS:
+        return today + timedelta(days=(_WEEKDAYS.index(word) - today.weekday() - 1) % 7 + 1)
+    return today + timedelta(days=("today", "tomorrow", "day after tomorrow").index(word))
 
 
 def say_window(slot: Slot, today: date) -> str:
@@ -122,6 +145,40 @@ async def speak_phone_numbers(text: str, text_type: object = None) -> str:
     Digits stay in order and only separators change, which keeps word timing intact.
     """
     return _PHONE_IN_TEXT.sub(_say_phone_in_text, text)
+
+
+# Ten digits said or written any way: "five-five-five, zero-one-four, ...", "5 5 5, 0 1 4".
+_TEN_DIGITS = re.compile(
+    rf"\b(?:(?:{'|'.join(_DIGIT_WORDS)}|\d)[\s,.{_DASH}()]*){{9}}(?:{'|'.join(_DIGIT_WORDS)}|\d)\b",
+    re.IGNORECASE,
+)
+
+
+def own_numbers_right(
+    *numbers: str, said_by_caller: Callable[[str], bool] = lambda digits: False
+) -> Callable[[str, object], Awaitable[str]]:
+    """A TTS text transform: a business number the model got slightly wrong, put right.
+
+    Seen in a simulated call: asked for the business's number, the model said
+    "five five five, zero one four, four four seven seven". It had mixed in the
+    caller's own number, and a caller would have rung a stranger. A number that
+    is at most two digits off one of ``numbers`` is said as that one, unless it
+    is one the caller gave (``said_by_caller``, asked with its ten digits).
+    """
+    ours = [digits for number in numbers if (digits := normalize_phone(number))]
+
+    def fix(match: re.Match[str]) -> str:
+        said = spoken_digits(match.group(0))
+        if len(said) != 10 or said_by_caller(said):
+            return match.group(0)
+        off = {own: sum(a != b for a, b in zip(said, own, strict=True)) for own in ours}
+        nearest = min(off, key=lambda own: off[own], default=None)
+        return say_phone(nearest) if nearest and off[nearest] <= 2 else match.group(0)
+
+    async def transform(text: str, text_type: object = None) -> str:
+        return _TEN_DIGITS.sub(fix, text)
+
+    return transform
 
 
 def spell_code(code: str) -> str:
