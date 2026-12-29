@@ -56,9 +56,16 @@ uv run scripts/booking_call.py                        # book a visit, turn by tu
 uv run scripts/booking_call.py --scenario reschedule  # or cancel, wrong-code,
                                                       # transfer, emergency
 uv run scripts/booking_call.py --interactive          # you type the caller's lines
+uv run scripts/simulated_call.py --pace 28            # a whole call by voice, recorded
 ```
 
-`booking_call.py` uses a throwaway calendar, so it never touches real bookings.
+`simulated_call.py` needs no microphone: a computer voice phones the bot, answers
+what Riley asks, pauses in its phone number and talks over her once, and both sides
+are recorded. `--pace` spaces out the caller's lines to stay inside free-tier limits;
+that waiting is cut from the recording, and Riley's reply times are not.
+
+`booking_call.py` and `simulated_call.py` use a throwaway calendar, so they never
+touch real bookings.
 
 ## Architecture
 
@@ -99,6 +106,7 @@ flowchart LR
 | `receptionist/text_call.py` | Runs a call on typed turns, for tests and the scripted caller. |
 | `tests/voice_harness.py` | Runs a call with timed (silent) speech and real turn-taking, for the silence, noise and transfer tests. |
 | `scripts/smoke_test.py` | One headless turn through the real LLM and TTS, with timings. |
+| `scripts/simulated_call.py` | A whole voice call with a simulated caller, through the real speech-to-text, LLM and voice. |
 | `scripts/booking_call.py` | A whole call through the real LLM with a scripted (or typed) caller, with per-turn latency. |
 
 Some decisions worth calling out:
@@ -581,7 +589,7 @@ selection, defaults and missing keys) but nobody has run it here yet.
 
 | Part | Provider | Key | Default model or voice | Verified live |
 |---|---|---|---|---|
-| STT | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.5-transcribe-live` | Yes, in calls (2026-12-07, 2026-12-08) |
+| STT | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-transcribe-live-1` | Yes, in a whole simulated booking call (2026-12-29). The older `gemini-3.5-transcribe-live` hears "five five five" as "5". |
 | STT | `deepgram` | `DEEPGRAM_API_KEY` | `nova-3-general` | Not yet |
 | STT | `groq` | `GROQ_API_KEY` | `whisper-large-v3-turbo` | Not yet |
 | LLM | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.6-flash`, fallback `gemini-3.5-flash-lite` | Yes, in calls and smoke tests |
