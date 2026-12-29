@@ -142,6 +142,9 @@ def test_names_are_spelled_letter_by_letter():
         ("It's 555 010 4477, any time.", "It's 5 5 5, 0 1 0, 4 4 7 7, any time."),
         ("Dial +1 555 010 4477.", "Dial 1, 5 5 5, 0 1 0, 4 4 7 7."),
         ("Call 555-0142 now", "Call 5 5 5, 0 1 4 2 now"),
+        # A non-breaking hyphen, as GPT-OSS writes it, and an en dash.
+        ("Our number is (555) 010\u20114477.", "Our number is 5 5 5, 0 1 0, 4 4 7 7."),
+        ("555\u2013010\u20134477", "5 5 5, 0 1 0, 4 4 7 7"),
         (
             "Two numbers: 555-0142 or (555) 010-4499.",
             "Two numbers: 5 5 5, 0 1 4 2 or 5 5 5, 0 1 0, 4 4 9 9.",

@@ -896,6 +896,10 @@ class BookingFlow:
                 default=0,
             )
             said = spoken_digits(self._caller_said(fm))
+            if digits not in said:
+                # Made up: live, a model asked for the number and answered
+                # itself. Keeping it would spoil the real one.
+                return None, INCOMPLETE
             if len(joined) == 10:
                 phone, parts = joined, [kept, digits]
             elif len(kept) + len(digits) - overlap == 10:

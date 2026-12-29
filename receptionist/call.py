@@ -57,6 +57,7 @@ from receptionist.booking.flow import BookingFlow
 from receptionist.business import Business
 from receptionist.calendar import AsyncCalendar
 from receptionist.ending import CallEnd
+from receptionist.replies import OneQuestion
 from receptionist.resilience import FALLBACK_APOLOGY, FallbackLLM, llm_services
 from receptionist.silence import SilenceWatch
 from receptionist.turns import DETAIL_STEP, DetailPauseStopStrategy, default_start_strategies
@@ -161,7 +162,8 @@ def build_call(
     )
     user_aggregator, assistant_aggregator = aggregators
 
-    processors = [transport_input, stt, user_aggregator, llm, *(after_llm or []), tts]
+    processors = [transport_input, stt, user_aggregator, llm, *(after_llm or [])]
+    processors += [OneQuestion(), tts]
     processors += [transport_output, *(after_output or [])]
     pipeline = Pipeline([p for p in processors if p is not None] + [assistant_aggregator])
     worker = PipelineWorker(

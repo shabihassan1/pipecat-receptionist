@@ -14,7 +14,7 @@ def test_defaults_to_gemini():
     settings = load_settings({"GOOGLE_API_KEY": "test-key"})
 
     assert settings.stt_provider == "gemini"
-    assert settings.stt_model == "gemini-3.5-transcribe-live"
+    assert settings.stt_model == "gemini-transcribe-live-1"
     assert settings.llm_provider == "gemini"
     assert settings.llm_model == settings.gemini_llm_model
     assert settings.llm_model == "gemini-3.6-flash"

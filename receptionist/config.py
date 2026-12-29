@@ -87,7 +87,9 @@ class Settings:
     openai_compatible_api_key: str | None = None
 
     # Speech-to-text models. The non-Gemini defaults are Pipecat's own.
-    gemini_stt_model: str = "gemini-3.5-transcribe-live"
+    # The older gemini-3.5-transcribe-live hears "five five five" as "5", so a
+    # phone number with repeated digits could never be completed.
+    gemini_stt_model: str = "gemini-transcribe-live-1"
     deepgram_stt_model: str = "nova-3-general"
     groq_stt_model: str = "whisper-large-v3-turbo"
 

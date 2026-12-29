@@ -106,6 +106,24 @@ async def test_part_of_a_number_is_kept_until_the_rest_comes(flow):
     assert result["phone_digits"] == "5 5 5, 6 6 6, 1 1 1 1"
 
 
+async def test_part_of_a_number_the_caller_never_said_is_not_kept(flow):
+    # Seen in a simulated call: the model asked for the number, answered itself
+    # with seven digits, and the caller's real ones could never complete them.
+    fm = FakeFlowManager()
+    fm.hears("Dana Miller, 12 Alder Way.")
+
+    result, _ = await flow.record_contact_details({**CONTACT, "phone": "5550199"}, fm)
+
+    assert result["still_needed"] == ["phone"]
+    assert "phone" not in result  # no "7 digits so far"
+    assert "phone_so_far" not in fm.state
+
+    fm.hears("555 014 2233")
+    _, node = await flow.record_contact_details({"phone": "555 014 2233"}, fm)
+
+    assert node_name(node) == "offer_slots"
+
+
 async def test_the_whole_number_after_part_of_it_also_works(flow):
     fm = FakeFlowManager()
     fm.hears("12 Alder Way", "It's five five five,", "zero one four two two three three.")

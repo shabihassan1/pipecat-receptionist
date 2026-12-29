@@ -90,13 +90,16 @@ def say_phone(digits: str) -> str:
 # run of digits, so dates ("2026-12-16"), prices and times are left alone. US
 # area codes and exchanges don't start with 0 or 1, which keeps a range like
 # "100-2000" out; one like "250-1000" would still be read as a number.
+# Models also write the hyphen as a non-breaking or longer one: GPT-OSS does
+# every time ("(555) 010\u20114477").
+_DASH = r"\-\u2010-\u2015\u2212"
 _PHONE_IN_TEXT = re.compile(
-    r"(?<![\w.$€£-])"
+    rf"(?<![\w.$€£{_DASH}])"
     r"(?:"
-    r"(?:\+?1[\s.\-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.\-])\d{3}[\s.\-]\d{4}"
-    r"|[2-9]\d{2}-\d{4}"
+    rf"(?:\+?1[\s.{_DASH}]?)?(?:\([2-9]\d{{2}}\)\s?|[2-9]\d{{2}}[\s.{_DASH}])\d{{3}}[\s.{_DASH}]\d{{4}}"
+    rf"|[2-9]\d{{2}}[{_DASH}]\d{{4}}"
     r")"
-    r"(?![\w$€£]|[.\-]\d)"
+    rf"(?![\w$€£]|[.{_DASH}]\d)"
 )
 
 
